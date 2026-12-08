@@ -66,8 +66,10 @@ intake). The applicant's name, email and phone are read from the form's labels; 
 the application as written, and attachments are saved on it. Read mails move to a `Processed` folder. Emails that
 can't be read are listed under **Applications mailbox → Needs attention**, where a coordinator logs or dismisses them.
 Settings in `.env`: `ENROLLMENT_IMAP_HOST`, `_PORT` (993), `_SECURE` (true), `_USER`, `_PASS`, `_MAILBOX` (INBOX),
-`_PROCESSED` (Processed; empty = leave mails in place), `_INTERVAL_SECONDS` (120). The field labels it recognises are
-in `server/apps/enrollment-mail.js` (`LABELS`) and will be tuned to the real application email.
+`_PROCESSED` (Processed; empty = leave mails in place), `_INTERVAL_SECONDS` (120). It reads the website's "Student Enrollment on Website" form
+(Drupal Webform): First Name + Surname, Email Address and Contact Number fill the application, and every other answer
+(Nationality, ID Number, Course Selection, the uploaded documents' links and so on) is shown on it as written. The labels
+are in `server/apps/enrollment-mail.js` (`LABELS`).
 
 **Settings** (Institution Administrators): the verification checks, the pack documents, reminder and follow-up
 timing, the number prefix, the institution name, and the wording of every email to applicants.

@@ -1,6 +1,7 @@
 /**
  * Enrollment mail intake: reading an application form out of an email, and the full mailbox round trip against a
- * local test IMAP server (hoodiecrow). The sample mails are made up until a real application email is available.
+ * local test IMAP server (hoodiecrow). WEBFORM is a copy of a real "Student Enrollment on Website" mail with made-up
+ * applicant details.
  */
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -41,6 +42,7 @@ const FORM = [
   '--b1--',
   '',
 ].join('\r\n');
+const WEBFORM = fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'webform-application.eml'), 'utf8');
 const PLAIN = 'From: Someone <someone@example.com>\r\nSubject: Question about fees\r\nMessage-ID: <q-1@example.com>\r\nDate: Mon, 7 Dec 2026 11:00:00 +0200\r\n\r\nHi, how much are the fees?\r\n';
 
 test('reads the applicant and keeps the other form fields as written', async () => {
@@ -52,6 +54,24 @@ test('reads the applicant and keeps the other form fields as written', async () 
     name: 'Hamza Ally', email: 'hamza@example.com', phone: '+27 82 555 0123',
     fields: { Country: 'Malawi', Course: '\'Alimiyyah', 'Previous studies': 'Hifz completed.\nTwo years of Arabic.' },
   });
+});
+
+test('reads the website enrollment form (Drupal Webform)', async () => {
+  const { simpleParser } = await import('mailparser');
+  const p = await simpleParser(WEBFORM);
+  const r = mail.applicationFromMail({ html: p.html, text: p.text });
+  assert.equal(r.problem, undefined);
+  assert.equal(r.application.name, 'Yusuf Testman');
+  assert.equal(r.application.email, 'yusuf.testman@example.com');
+  assert.equal(r.application.phone, '0825550111');
+  const f = r.application.fields;
+  assert.equal(f.Nationality, 'South Africa');
+  assert.equal(f['Course Selection'], 'Ifta');
+  assert.equal(f['Are you a Hafiz?'], 'No');
+  assert.match(f['ID Copy'], /^logo_blue-e1624096371194\.png \(https:\/\/dua\.org\.za\/sites\/default\/files\/webform\/applications\/logo_blue-e1624096371194\.png\)$/);
+  assert.equal(f['Substance or Other Addiction Details'], 'None to note (test data).');
+  assert.equal(f['Contact Number of Parent/Guardian'], undefined); // left empty on the form
+  assert.ok(!('Email Address' in f) && !('First Name' in f));
 });
 
 test('one-line "Label: value" text works too; a mistyped email falls back to Reply-To', () => {
@@ -82,6 +102,7 @@ before(async () => {
       { raw: FORM, internaldate: '07-Dec-2026 10:00:00 +0200' },
       { raw: FORM, internaldate: '07-Dec-2026 10:01:00 +0200' }, // the same mail twice
       { raw: PLAIN, internaldate: '07-Dec-2026 11:00:00 +0200' },
+      { raw: WEBFORM, internaldate: '08-Dec-2026 22:03:14 +0200' },
     ] } },
   });
   await new Promise((r) => imap.listen(IMAP_PORT, r));
@@ -113,7 +134,7 @@ test('the mailbox check logs applications, skips duplicates and lists the rest a
   assert.equal((await call('POST', '/auth/login', { email: 'coordinator@institution.local', password: 'Password123' })).status, 200);
   const r = await call('POST', '/apps/enrollment/inbox/check');
   assert.equal(r.result.ok, true, r.result.error);
-  assert.deepEqual({ a: r.result.applications, n: r.result.attention, d: r.result.duplicates }, { a: 1, n: 1, d: 1 });
+  assert.deepEqual({ a: r.result.applications, n: r.result.attention, d: r.result.duplicates }, { a: 2, n: 1, d: 1 });
 
   const list = await call('GET', '/apps/enrollment?q=Hamza');
   assert.equal(list.applications.length, 1);
@@ -128,12 +149,17 @@ test('the mailbox check logs applications, skips duplicates and lists the rest a
   const file = await fetch(`${BASE}/api/apps/enrollment/files/${a.applicationFiles[0].id}`, { headers: { Cookie: cookie } });
   assert.equal(await file.text(), '%PDF passport');
   assert.ok((await call('GET', '/notifications')).notifications.some((x) => x.type === 'enrollment_received'));
+  const w = await call('GET', '/apps/enrollment?q=Testman');
+  const wa = (await call('GET', `/apps/enrollment/${w.applications[0].id}`)).application;
+  assert.equal(wa.receivedOn, '2026-12-08');
+  assert.equal(wa.formFields['Course Selection'], 'Ifta');
+  assert.deepEqual(wa.applicationFiles.map((x) => x.name), ['id-copy.png', 'report-card.pdf']);
 
   // Everything read was moved to Processed
   const c = new ImapFlow({ host: '127.0.0.1', port: IMAP_PORT, secure: false, auth: { user: 'testuser', pass: 'testpass' }, logger: false });
   await c.connect();
   assert.equal((await c.status('INBOX', { messages: true })).messages, 0);
-  assert.equal((await c.status('Processed', { messages: true })).messages, 3);
+  assert.equal((await c.status('Processed', { messages: true })).messages, 4);
   await c.logout();
 });
 

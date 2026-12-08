@@ -13,6 +13,11 @@ const TONE = { awaiting_processing: 'amber', awaiting_approval: 'blue', awaiting
 const FIELD = { applicantName: 'Applicant', email: 'Email', phone: 'Phone', receivedOn: 'Received on', notes: 'Notes' };
 const EMAIL_STATUS = { sent: ['Sent', 'green'], saved: ['Saved, not sent (email not set up)', 'amber'], failed: ['Failed', 'red'], no_address: ['Not sent: no email address', 'amber'] };
 const EMAIL_KIND = { failed_validation: 'Failed verification', rejected: 'Rejected', pack: 'Application pack', visa_followup: 'Visa follow-up', arrival: 'Arrival date and visa' };
+// A form answer; a file answer reads "name (https://link)" and becomes a link to the file on the website
+const formValue = (v) => html`${String(v).split('\n').map((line) => {
+  const m = /^(.*) \((https:\/\/[^\s)]+)\)$/.exec(line);
+  return m ? html`<span class="block">${icon('paperclip', 'size-3.5 inline text-slate-400')} <a href="${m[2]}" target="_blank" rel="noopener noreferrer" class="text-brand-700 hover:underline">${m[1]}</a></span>` : html`<span class="block">${line}</span>`;
+})}`;
 const fileLink = (f) => html`<a href="/api/apps/enrollment/files/${f.id}" class="text-brand-700 hover:underline">${f.name}</a> <span class="text-xs text-slate-400">${Math.max(1, Math.round(f.size / 1024))} KB</span>`;
 
 const localToday = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
@@ -288,7 +293,7 @@ async function detailView(el, ctx, id) {
         ${a.source === 'email' || a.formFields || a.applicationFiles.length ? section('From the application email', html`
           ${a.mail ? html`<p class="text-sm text-slate-500">Received ${fmtDateTime(a.mail.received_at)}${a.mail.from_addr ? ` from ${a.mail.from_addr}` : ''}${a.mail.subject ? html` · <span class="text-slate-700">${a.mail.subject}</span>` : ''}</p>` : ''}
           ${a.formFields && Object.keys(a.formFields).length ? html`<dl class="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${Object.entries(a.formFields).map(([k, v]) => html`
-            <div class="${String(v).length > 60 ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${k}</dt><dd class="whitespace-pre-line text-slate-900">${v}</dd></div>`)}</dl>` : ''}
+            <div class="${String(v).length > 60 ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${k}</dt><dd class="text-slate-900">${formValue(v)}</dd></div>`)}</dl>` : ''}
           ${a.applicationFiles.length ? html`<div class="mt-4"><p class="text-sm text-slate-500">Attachments</p><ul class="mt-1 space-y-1 text-sm">${a.applicationFiles.map((f) => html`<li>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</li>`)}</ul></div>` : ''}`) : ''}
         ${section('1. Verification (Application Coordinator)', verificationBody, canVerify ? 'ring-2 ring-brand-200' : '')}
         ${section('2. Approval (Approver)', decisionBody, canDecide ? 'ring-2 ring-brand-200' : '')}

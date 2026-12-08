@@ -7,8 +7,9 @@
  * mail's attachments are saved on the application. Messages are then moved to a "Processed" folder. A message the app
  * can't read goes to "Needs attention", where an Application Coordinator can log it by hand or dismiss it.
  *
- * Built on the same pattern as Ifta Admin's question intake. The field names are a first guess until a sample
- * application email is available: see LABELS below.
+ * Built on the same pattern as Ifta Admin's question intake. The website's enrollment form (Drupal Webform, "Student
+ * Enrollment on Website") is read by its labels: First Name + Surname, Email Address and Contact Number fill the
+ * application; every other answer (Nationality, ID Number, Course Selection, ...) is kept as written.
  *
  * Settings (in .env):
  *   ENROLLMENT_IMAP_HOST, ENROLLMENT_IMAP_PORT (993), ENROLLMENT_IMAP_SECURE (true),
@@ -73,7 +74,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 // The form's labels (as they appear in the mail) and the application field each one fills. Every other label is kept
 // as an extra detail on the application, under its own label.
 const LABELS = [
-  [/^(name|full name|full names|your name|applicant|applicant name|applicant's name|student name|name of applicant|submitted by)$/, 'name'],
+  [/^(name|full name|full names|your name|applicant|applicant name|applicant's name|student name|student's name|name of applicant|submitted by)$/, 'name'],
   [/^(first name|first names|given name|given names|name\(s\))$/, 'firstName'],
   [/^(surname|last name|family name)$/, 'surname'],
   [/^(e-?mail|e-?mail address|your e-?mail|applicant e-?mail|applicant's e-?mail)$/, 'email'],
@@ -107,6 +108,31 @@ export function htmlToText(html) {
     .trim();
 }
 
+/**
+ * The website's application form (Drupal Webform) mails each answer as
+ *   <div id="webform-component-<key>"><label>Label </label> value</div>
+ * Reads those in order: [{label, value}], or null when the mail is not in that format. A file answer is the file's name
+ * followed by its link on the website.
+ */
+export function readWebform(html) {
+  const src = String(html || '');
+  if (!/id=["']?webform-component-/i.test(src)) return null;
+  const out = [];
+  const re = /<div[^>]*id=["']?webform-component-[^"'\s>]+["']?[^>]*>([\s\S]*?)<\/div>/gi;
+  let m;
+  while ((m = re.exec(src))) {
+    const inner = m[1];
+    const lab = /<label[^>]*>([\s\S]*?)<\/label>/i.exec(inner);
+    if (!lab) continue;
+    const label = htmlToText(lab[1]).replace(/\s+/g, ' ').replace(/[\s:*]+$/, '').trim();
+    let rest = inner.slice(lab.index + lab[0].length)
+      .replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, text) => `${htmlToText(text)} (${href})\n`);
+    const value = htmlToText(rest).split('\n').map((l) => l.trim()).filter(Boolean).join('\n');
+    if (label) out.push({ label, value });
+  }
+  return out;
+}
+
 /** Reads the labelled fields out of a mail's text, in order: [{label, value}]. */
 export function readForm(text) {
   const out = [];
@@ -131,7 +157,7 @@ export function readForm(text) {
  */
 export function applicationFromMail({ html, text, replyTo, fromName }) {
   const body = html ? htmlToText(html) : String(text || '').trim();
-  const pairs = readForm(body);
+  const pairs = readWebform(html) || readForm(body);
   const known = {};
   const extra = {};
   for (const { label, value } of pairs) {
