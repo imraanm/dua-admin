@@ -45,6 +45,7 @@ function client() {
     get: (p) => call('GET', p), post: (p, b = {}) => call('POST', p, b), patch: (p, b = {}) => call('PATCH', p, b),
     put: (p, b = {}) => call('PUT', p, b), del: (p) => call('DELETE', p),
     login: (email, password) => call('POST', '/auth/login', { email, password }),
+    cookie: () => cookie,
   };
 }
 
@@ -76,7 +77,7 @@ test('state-changing requests need the CSRF header', async () => {
 
 test('starter roles: Institution Administrator plus the Enrollment roles', async () => {
   const roles = (await admin.get('/admin/roles')).roles;
-  assert.deepEqual(roles.map((r) => r.key).sort(), ['enrollment_admin', 'enrollment_officer', 'institution_admin']);
+  assert.deepEqual(roles.map((r) => r.key).sort(), ['application_coordinator', 'approver', 'institution_admin', 'letter_generator']);
   assert.equal(roles.find((r) => r.isSystem).name, 'Institution Administrator');
   const me = await admin.get('/me');
   assert.deepEqual(me.access.sections, ['dashboard', 'enrollment', 'notices', 'directory', 'admin']);
@@ -84,7 +85,7 @@ test('starter roles: Institution Administrator plus the Enrollment roles', async
 
 test('admin creates a user; creation is logged', async () => {
   const roles = (await admin.get('/admin/roles')).roles;
-  const officer = roles.find((r) => r.key === 'enrollment_officer');
+  const officer = roles.find((r) => r.key === 'application_coordinator');
   const r = await admin.post('/admin/users', { name: 'Test Person', email: 'test@institution.local', password: 'TempPass123', roleIds: [officer.id] });
   assert.equal(r.status, 201);
   staffId = r.user.id;
@@ -92,7 +93,7 @@ test('admin creates a user; creation is logged', async () => {
   assert.deepEqual(r.user.access.sections, ['dashboard', 'enrollment']);
   const log = await admin.get(`/admin/audit?targetType=user&targetId=${staffId}`);
   assert.ok(log.entries.some((e) => e.action === 'user.create'));
-  assert.ok(log.entries.some((e) => e.action === 'user.role_add' && e.details.role === 'Enrollment Officer'));
+  assert.ok(log.entries.some((e) => e.action === 'user.role_add' && e.details.role === 'Application Coordinator'));
   assert.equal((await admin.post('/admin/users', { name: 'Dup', email: 'TEST@institution.local', password: 'TempPass123' })).status, 409);
 });
 
@@ -125,15 +126,13 @@ test('admin grants and revokes section access per user; both logged', async () =
 });
 
 test('admin assigns and removes roles; both logged', async () => {
-  const ea = (await admin.get('/admin/roles')).roles.find((r) => r.key === 'enrollment_admin');
-  const a = (await staff.post('/apps/enrollment', { applicantName: 'To delete', receivedOn: '2026-11-03' })).application;
-  await admin.post(`/admin/users/${staffId}/roles`, { roleId: ea.id });
-  assert.equal((await staff.del(`/apps/enrollment/${a.id}`)).status, 200);
-  await admin.del(`/admin/users/${staffId}/roles/${ea.id}`);
-  const b = (await staff.post('/apps/enrollment', { applicantName: 'Keep', receivedOn: '2026-11-03' })).application;
-  assert.equal((await staff.del(`/apps/enrollment/${b.id}`)).status, 403);
+  const ap = (await admin.get('/admin/roles')).roles.find((r) => r.key === 'approver');
+  await admin.post(`/admin/users/${staffId}/roles`, { roleId: ap.id });
+  assert.ok((await staff.get('/me')).access.permissions.includes('enrollment.decide'));
+  await admin.del(`/admin/users/${staffId}/roles/${ap.id}`);
+  assert.ok(!(await staff.get('/me')).access.permissions.includes('enrollment.decide'));
   const log = await admin.get(`/admin/audit?targetType=user&targetId=${staffId}`);
-  assert.ok(log.entries.some((e) => e.action === 'user.role_remove' && e.details.role === 'Enrollment Administrator'));
+  assert.ok(log.entries.some((e) => e.action === 'user.role_remove' && e.details.role === 'Approver'));
 });
 
 test('editing a user is logged with before/after values', async () => {
@@ -144,7 +143,7 @@ test('editing a user is logged with before/after values', async () => {
 });
 
 test('role permission changes are logged', async () => {
-  const officer = (await admin.get('/admin/roles')).roles.find((r) => r.key === 'enrollment_officer');
+  const officer = (await admin.get('/admin/roles')).roles.find((r) => r.key === 'application_coordinator');
   await admin.patch(`/admin/roles/${officer.id}`, { permissions: [...officer.permissions, 'directory.export'] });
   const log = await admin.get('/admin/audit?action=role.update');
   assert.deepEqual(log.entries[0].details.permissionsGranted, ['directory.export']);
@@ -210,86 +209,293 @@ test('deleting a user is logged and keeps a snapshot', async () => {
 
 /* ---------- Enrollment Applications ---------- */
 
-const eAdmin = client();
-const eOfficer = client();
+const coord = client();
+const appr = client();
+const lettersUser = client();
+const upload = async (c, p, name, text) => {
+  const res = await fetch(`${BASE}/api${p}?name=${encodeURIComponent(name)}`, { method: 'POST', headers: { 'X-Requested-With': 'fetch', 'Content-Type': 'application/pdf', Cookie: c.cookie() }, body: Buffer.from(text) });
+  return { status: res.status, ...(await res.json()) };
+};
+const outboxFor = (addr) => fs.readdirSync(path.join(DATA_DIR, 'outbox')).filter((f) => f.includes(addr)).sort().map((f) => fs.readFileSync(path.join(DATA_DIR, 'outbox', f), 'utf8'));
+let appId;
 
-test('demo enrollment users and applications are seeded', async () => {
-  assert.equal((await eAdmin.login('enrollmentadmin@institution.local', 'Password123')).status, 200);
-  assert.equal((await eOfficer.login('enrollmentofficer@institution.local', 'Password123')).status, 200);
-  const r = await eAdmin.get('/apps/enrollment');
-  assert.ok(r.applications.length >= 3);
-  assert.deepEqual(r.statuses.map((s) => s.key), ['new', 'in_progress', 'closed']);
-  assert.equal((await eOfficer.get('/apps/notices')).status, 200); // individual grant
-  assert.equal((await eOfficer.get('/admin/users')).code, 'NO_SECTION_ACCESS');
+test('demo workflow users are seeded and see their own work first', async () => {
+  assert.equal((await coord.login('coordinator@institution.local', 'Password123')).status, 200);
+  assert.equal((await appr.login('approver@institution.local', 'Password123')).status, 200);
+  assert.equal((await lettersUser.login('letters@institution.local', 'Password123')).status, 200);
+  const r = await coord.get('/apps/enrollment');
+  assert.ok(r.applications.length >= 4);
+  assert.deepEqual(r.statuses.map((s) => s.key), ['awaiting_processing', 'awaiting_approval', 'awaiting_letter', 'pack_sent', 'arrived', 'rejected', 'failed_validation']);
+  assert.equal(r.counts.awaiting_approval, 1);
+  assert.equal((await coord.get('/apps/notices')).status, 200); // individual grant
+  assert.equal((await coord.get('/apps/enrollment/settings')).status, 403); // settings are for administrators
 });
 
-test('logging an application gives it a yearly reference; validation applies', async () => {
-  const a = (await eOfficer.post('/apps/enrollment', { applicantName: 'Zainab Ismail', email: 'Zainab@Example.com', receivedOn: '2025-03-04' })).application;
+test('the coordinator logs an application; it awaits processing with an intake reference', async () => {
+  const a = (await coord.post('/apps/enrollment', { applicantName: 'Zainab Ismail', email: 'Zainab@Example.com', receivedOn: '2025-03-04' })).application;
+  appId = a.id;
   assert.equal(a.reference, 'ENR-2025-0001');
   assert.equal(a.email, 'zainab@example.com');
-  assert.equal(a.status, 'new');
-  const b = (await eOfficer.post('/apps/enrollment', { applicantName: 'Second', receivedOn: '2025-05-01' })).application;
-  assert.equal(b.reference, 'ENR-2025-0002');
-  assert.equal((await eOfficer.post('/apps/enrollment', {})).status, 400);
-  assert.equal((await eOfficer.post('/apps/enrollment', { applicantName: 'X', email: 'not-an-email' })).status, 400);
-  assert.equal((await eOfficer.post('/apps/enrollment', { applicantName: 'X', status: 'bogus' })).status, 400);
+  assert.equal(a.status, 'awaiting_processing');
+  assert.equal(a.applicationNumber, null);
+  assert.equal((await coord.post('/apps/enrollment', {})).status, 400);
+  assert.equal((await coord.post('/apps/enrollment', { applicantName: 'X', email: 'not-an-email' })).status, 400);
+  assert.equal((await appr.post('/apps/enrollment', { applicantName: 'X' })).status, 403); // approvers don't log applications
 });
 
-test('editing an application is logged field by field and shown in its history', async () => {
-  const a = (await eOfficer.get('/apps/enrollment?q=Zainab')).applications[0];
-  const r = await eOfficer.patch(`/apps/enrollment/${a.id}`, { status: 'in_progress', notes: 'Called the parent.' });
-  assert.equal(r.application.status, 'in_progress');
-  const h = (await eOfficer.get(`/apps/enrollment/${a.id}/history`)).entries;
-  assert.equal(h[0].action, 'enrollment.update');
-  assert.deepEqual(h[0].details.changes.status, { from: 'new', to: 'in_progress' });
-  assert.equal(h[0].actor, 'Ebrahim Davids');
-  assert.equal(h.at(-1).action, 'enrollment.create');
-  const filtered = (await eOfficer.get('/apps/enrollment?status=in_progress')).applications;
-  assert.ok(filtered.every((x) => x.status === 'in_progress') && filtered.some((x) => x.id === a.id));
+test('verification: every check must be answered; all fine → numbered and awaiting approval', async () => {
+  const { checks } = await coord.get(`/apps/enrollment/${appId}`);
+  assert.ok(checks.length >= 3);
+  assert.equal((await appr.post(`/apps/enrollment/${appId}/verify`, { checks: {} })).status, 403);
+  assert.equal((await coord.post(`/apps/enrollment/${appId}/verify`, { checks: { [checks[0].id]: true } })).status, 400);
+  const all = Object.fromEntries(checks.map((c) => [c.id, true]));
+  const a = (await coord.post(`/apps/enrollment/${appId}/verify`, { checks: all })).application;
+  assert.equal(a.status, 'awaiting_approval');
+  assert.match(a.applicationNumber, /^APP-\d{4}-\d{4}$/);
+  assert.equal(a.verification.passed, true);
+  assert.equal((await coord.patch(`/apps/enrollment/${appId}`, { notes: 'x' })).status, 409); // no edits after verification
+  const n = await appr.get('/notifications');
+  assert.ok(n.notifications.some((x) => x.type === 'enrollment_approval' && x.title.includes(a.applicationNumber)));
 });
 
-test('only Enrollment Administrators delete applications; deletion is audited', async () => {
-  const a = (await eOfficer.get('/apps/enrollment?q=Second')).applications[0];
-  assert.equal((await eOfficer.del(`/apps/enrollment/${a.id}`)).status, 403);
-  assert.equal((await eAdmin.del(`/apps/enrollment/${a.id}`)).status, 200);
-  assert.equal((await eAdmin.get(`/apps/enrollment/${a.id}`)).status, 404);
-  const log = await admin.get('/admin/audit?action=enrollment.delete');
-  assert.equal(log.entries[0].details.reference, 'ENR-2025-0002');
+test('verification failure needs a note and emails the applicant to re-apply', async () => {
+  const b = (await coord.post('/apps/enrollment', { applicantName: 'Bilal Fail', email: 'bilal@example.com' })).application;
+  const { checks } = await coord.get(`/apps/enrollment/${b.id}`);
+  const answers = Object.fromEntries(checks.map((c, i) => [c.id, i !== 1]));
+  assert.equal((await coord.post(`/apps/enrollment/${b.id}/verify`, { checks: answers })).status, 400); // note required
+  const r = (await coord.post(`/apps/enrollment/${b.id}/verify`, { checks: answers, note: 'The ID copy is missing.' })).application;
+  assert.equal(r.status, 'failed_validation');
+  assert.equal(r.applicationNumber, null);
+  assert.equal(r.emails[0].kind, 'failed_validation');
+  assert.equal(r.emails[0].status, 'saved'); // no SMTP in tests
+  const mail = outboxFor('bilal@example.com').pop();
+  assert.match(mail, new RegExp(checks[1].label));
+  assert.match(mail, /The ID copy is missing\./);
+  assert.match(mail, /submit a new application/);
 });
 
-test('the dashboard shows enrollment counts to people with the section', async () => {
-  const w = Object.assign({}, ...(await eOfficer.get('/me/dashboard')).widgets);
-  assert.ok(w.enrollment.counts.new >= 1);
+test('the approver must give a reason to reject; the applicant is emailed with it', async () => {
+  const c = (await coord.post('/apps/enrollment', { applicantName: 'Rashid Reject', email: 'rashid@example.com' })).application;
+  const { checks } = await coord.get(`/apps/enrollment/${c.id}`);
+  await coord.post(`/apps/enrollment/${c.id}/verify`, { checks: Object.fromEntries(checks.map((x) => [x.id, true])) });
+  assert.equal((await coord.post(`/apps/enrollment/${c.id}/decision`, { decision: 'reject', comment: 'x' })).status, 403);
+  assert.equal((await appr.post(`/apps/enrollment/${c.id}/decision`, { decision: 'reject' })).status, 400);
+  const r = (await appr.post(`/apps/enrollment/${c.id}/decision`, { decision: 'reject', comment: 'Places are full for this intake.' })).application;
+  assert.equal(r.status, 'rejected');
+  assert.equal(r.decision.comment, 'Places are full for this intake.');
+  const mail = outboxFor('rashid@example.com').pop();
+  assert.match(mail, /declined/);
+  assert.match(mail, /Places are full for this intake\./);
+});
+
+test('approval sends the application to the ATII Letter Generator', async () => {
+  const a = (await appr.post(`/apps/enrollment/${appId}/decision`, { decision: 'approve' })).application;
+  assert.equal(a.status, 'awaiting_letter');
+  const n = await lettersUser.get('/notifications');
+  assert.ok(n.notifications.some((x) => x.type === 'enrollment_letter'));
+  assert.equal((await appr.post(`/apps/enrollment/${appId}/decision`, { decision: 'approve' })).status, 409);
+});
+
+test('the letter generator can decline with a reason; it goes back to the coordinators to verify again', async () => {
+  assert.equal((await lettersUser.post(`/apps/enrollment/${appId}/letter`, { action: 'decline' })).status, 400);
+  const a = (await lettersUser.post(`/apps/enrollment/${appId}/letter`, { action: 'decline', reason: 'Passport number does not match.' })).application;
+  assert.equal(a.status, 'awaiting_processing');
+  assert.equal(a.returned.reason, 'Passport number does not match.');
+  assert.equal(a.verification, null);
+  const number = a.applicationNumber;
+  assert.ok(number); // keeps its number
+  assert.ok((await coord.get('/notifications')).notifications.some((x) => x.type === 'enrollment_returned'));
+  // Verified and approved again: same number
+  const { checks } = await coord.get(`/apps/enrollment/${appId}`);
+  const again = (await coord.post(`/apps/enrollment/${appId}/verify`, { checks: Object.fromEntries(checks.map((x) => [x.id, true])) })).application;
+  assert.equal(again.applicationNumber, number);
+  assert.equal((await appr.post(`/apps/enrollment/${appId}/decision`, { decision: 'approve', comment: 'Fine now.' })).application.status, 'awaiting_letter');
+});
+
+test('sending the application pack needs the ATII reference and letter; pack documents are attached', async () => {
+  assert.equal((await upload(admin, '/apps/enrollment/settings/pack-documents', 'Welcome guide.pdf', '%PDF guide')).status, 201);
+  assert.equal((await lettersUser.post(`/apps/enrollment/${appId}/letter`, { action: 'send_pack', reference: 'ATII-77' })).status, 400); // no letter yet
+  assert.equal((await upload(lettersUser, `/apps/enrollment/${appId}/letter-file`, 'ATII letter.pdf', '%PDF letter')).status, 201);
+  assert.equal((await lettersUser.post(`/apps/enrollment/${appId}/letter`, { action: 'send_pack' })).status, 400); // no reference
+  const a = (await lettersUser.post(`/apps/enrollment/${appId}/letter`, { action: 'send_pack', reference: 'ATII-77' })).application;
+  assert.equal(a.status, 'pack_sent');
+  assert.equal(a.letter.reference, 'ATII-77');
+  assert.deepEqual(a.emails[0].attachments, ['Welcome guide.pdf', 'ATII letter.pdf']);
+  const mail = outboxFor('zainab@example.com').pop();
+  assert.match(mail, /ATII-77/);
+  assert.match(mail, /- ATII letter\.pdf/);
+  const file = await fetch(`${BASE}/api/apps/enrollment/files/${a.letterFile.id}`, { headers: { Cookie: coord.cookie() } });
+  assert.equal(await file.text(), '%PDF letter');
+});
+
+const day = 864e5;
+const linkIn = (mail) => mail.match(/\/p\/enrollment\/visa\/([A-Za-z0-9_-]+)/)?.[0];
+const pub = (p, form) => fetch(BASE + p, form ? { method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form) } : {});
+
+test('visa follow-up emails go out every 14 days with the applicant’s private link', async () => {
+  const r1 = await admin.post('/apps/enrollment/settings/run-reminders', { at: new Date(Date.now() + 13 * day).toISOString() });
+  assert.equal(r1.visaFollowUps, 0);
+  const r2 = await admin.post('/apps/enrollment/settings/run-reminders', { at: new Date(Date.now() + 15 * day).toISOString() });
+  assert.equal(r2.visaFollowUps, 1);
+  assert.equal((await admin.post('/apps/enrollment/settings/run-reminders', { at: new Date(Date.now() + 16 * day).toISOString() })).visaFollowUps, 0);
+  assert.equal((await admin.post('/apps/enrollment/settings/run-reminders', { at: new Date(Date.now() + 30 * day).toISOString() })).visaFollowUps, 1);
+  const mail = outboxFor('zainab@example.com').pop();
+  assert.match(mail, /status of your visa application/);
+  assert.ok(linkIn(mail));
+  assert.equal((await appr.post(`/apps/enrollment/${appId}/visa`, { status: 'applied' })).status, 403);
+  const a = (await coord.post(`/apps/enrollment/${appId}/visa`, { status: 'applied', note: 'Applied on 3 Jan.' })).application;
+  assert.equal(a.visa.status, 'applied');
+  assert.equal(a.visa.stoppedAt, null);
+  assert.equal((await coord.post(`/apps/enrollment/${appId}/visa`, { status: 'applied', arrivalDate: '2026-02-01' })).status, 400); // arrival date only once granted
+});
+
+test('the applicant answers on the private page; a granted visa asks for the arrival date and visa copy', async () => {
+  const link = linkIn(outboxFor('zainab@example.com').pop());
+  let page = await (await pub(link)).text();
+  assert.match(page, /Where are you with your visa application/);
+  assert.equal((await pub('/p/enrollment/visa/not-a-real-token-123456789')).status, 404);
+  page = await (await pub(link, { answer: 'applied', note: 'Waiting on the embassy' })).text();
+  assert.match(page, /Thank you/);
+  assert.equal((await coord.get(`/apps/enrollment/${appId}`)).application.visa.note, 'Waiting on the embassy');
+  const res = await pub(link, { answer: 'granted' });
+  assert.equal(res.status, 303);
+  assert.match(outboxFor('zainab@example.com').pop(), /when will you arrive/);
+  page = await (await pub(link)).text();
+  assert.match(page, /data-visa-upload/);
+  assert.ok((await coord.get('/notifications')).notifications.some((x) => x.type === 'enrollment_visa'));
+  // Still waiting on the arrival date and the visa, so the emails continue (now asking for those)
+  assert.equal((await admin.post('/apps/enrollment/settings/run-reminders', { at: new Date(Date.now() + 60 * day).toISOString() })).visaFollowUps, 1);
+  assert.match(outboxFor('zainab@example.com').pop(), /when will you arrive/);
+  await pub(link, { answer: 'granted', arrivalDate: '2027-01-15' });
+  let a = (await coord.get(`/apps/enrollment/${appId}`)).application;
+  assert.equal(a.visa.arrivalDate, '2027-01-15');
+  assert.equal(a.visa.stoppedAt, null);
+  const up = await fetch(`${BASE}${link}/document?name=visa.pdf`, { method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: Buffer.from('%PDF visa') });
+  assert.equal(up.status, 201);
+  a = (await coord.get(`/apps/enrollment/${appId}`)).application;
+  assert.equal(a.visaDocument.name, 'visa.pdf');
+  assert.ok(a.visa.stoppedAt); // arrival date and visa are in: no more emails
+  assert.equal((await admin.post('/apps/enrollment/settings/run-reminders', { at: new Date(Date.now() + 90 * day).toISOString() })).visaFollowUps, 0);
+  const h = (await coord.get(`/apps/enrollment/${appId}/history`)).entries;
+  assert.ok(h.some((e) => e.action === 'enrollment.visa_document' && e.actor.includes('Zainab')));
+});
+
+test('staff mark the student as arrived, which closes the private link', async () => {
+  const link = linkIn(outboxFor('zainab@example.com').pop());
+  assert.equal((await appr.post(`/apps/enrollment/${appId}/arrived`, {})).status, 403);
+  const a = (await coord.post(`/apps/enrollment/${appId}/arrived`, { date: '2027-01-16' })).application;
+  assert.equal(a.status, 'arrived');
+  assert.equal(a.arrived.at, '2027-01-16');
+  assert.equal((await coord.post(`/apps/enrollment/${appId}/arrived`, {})).status, 409);
+  assert.equal((await pub(link)).status, 404);
+});
+
+/** Takes a new application all the way to a sent pack, and returns it with the applicant's link. */
+async function packSent(name, email) {
+  const x = (await coord.post('/apps/enrollment', { applicantName: name, email })).application;
+  const { checks } = await coord.get(`/apps/enrollment/${x.id}`);
+  await coord.post(`/apps/enrollment/${x.id}/verify`, { checks: Object.fromEntries(checks.map((c) => [c.id, true])) });
+  await appr.post(`/apps/enrollment/${x.id}/decision`, { decision: 'approve' });
+  await upload(lettersUser, `/apps/enrollment/${x.id}/letter-file`, 'letter.pdf', '%PDF');
+  await lettersUser.post(`/apps/enrollment/${x.id}/letter`, { action: 'send_pack', reference: `ATII-${x.id}` });
+  await admin.post('/apps/enrollment/settings/run-reminders', { at: new Date(Date.now() + 15 * day).toISOString() });
+  return { id: x.id, link: linkIn(outboxFor(email).pop()) };
+}
+
+test('the applicant can opt out of the follow-up emails; staff are told and cannot restart them', async () => {
+  const { id, link } = await packSent('Omar Optout', 'omar@example.com');
+  assert.ok(link);
+  const page = await (await pub(link, { answer: 'stop', note: 'Going elsewhere' })).text();
+  assert.match(page, /won’t receive these emails/);
+  const a = (await coord.get(`/apps/enrollment/${id}`)).application;
+  assert.ok(a.visa.stoppedAt);
+  assert.match(a.visa.stoppedByApplicant.reason, /Going elsewhere/);
+  assert.ok((await coord.get('/notifications')).notifications.some((x) => x.type === 'enrollment_optout'));
+  assert.equal((await coord.post(`/apps/enrollment/${id}/visa`, { followUps: true })).status, 400);
+  const before = outboxFor('omar@example.com').length;
+  await admin.post('/apps/enrollment/settings/run-reminders', { at: new Date(Date.now() + 120 * day).toISOString() });
+  assert.equal(outboxFor('omar@example.com').length, before);
+  assert.match(await (await pub(link)).text(), /won’t receive these reminders/);
+});
+
+test('the private link expires', async () => {
+  const { id, link } = await packSent('Esa Expired', 'esa@example.com');
+  assert.equal((await pub(link)).status, 200);
+  const { DatabaseSync } = await import('node:sqlite');
+  const d = new DatabaseSync(path.join(DATA_DIR, 'dua-admin.db'));
+  d.prepare('UPDATE enrollment_applications SET followup_token_expires_at = ? WHERE id = ?').run('2000-01-01T00:00:00.000Z', id);
+  d.close();
+  assert.equal((await pub(link)).status, 404);
+});
+
+test('coordinators are reminded about applications awaiting processing too long', async () => {
+  const at = new Date(Date.now() + 3 * 864e5).toISOString();
+  const r = await admin.post('/apps/enrollment/settings/run-reminders', { at });
+  assert.ok(r.reminded >= 1);
+  const n = (await coord.get('/notifications')).notifications.find((x) => x.type === 'enrollment_waiting');
+  assert.match(n.title, /awaiting processing for more than 2 days/);
+  assert.equal((await admin.post('/apps/enrollment/settings/run-reminders', { at })).reminded, 0); // once per period
+});
+
+test('settings: checks, emails and numbering can be changed and are audited', async () => {
+  const s = await admin.get('/apps/enrollment/settings');
+  assert.equal(s.settings.visaFollowUpDays, 14);
+  assert.equal((await admin.post('/apps/enrollment/settings/checks', { label: 'Proof of address attached' })).status, 201);
+  assert.ok((await admin.get('/apps/enrollment/settings')).checks.some((c) => c.label === 'Proof of address attached'));
+  const r = await admin.put('/apps/enrollment/settings', { numberPrefix: 'dua', emails: { rejected: { subject: 'About {{applicationNumber}}', body: 'Sorry {{applicantName}}.' } } });
+  assert.equal(r.settings.numberPrefix, 'DUA');
+  assert.equal(r.settings.emails.rejected.subject, 'About {{applicationNumber}}');
+  assert.equal((await admin.put('/apps/enrollment/settings', { numberPrefix: 'A-B' })).status, 400);
+  assert.ok((await admin.get('/admin/audit?action=enrollment.settings')).entries.length >= 1);
+});
+
+test('only administrators delete applications; deletion is audited', async () => {
+  const a = (await coord.post('/apps/enrollment', { applicantName: 'Delete Me' })).application;
+  assert.equal((await coord.del(`/apps/enrollment/${a.id}`)).status, 403);
+  assert.equal((await admin.del(`/apps/enrollment/${a.id}`)).status, 200);
+  assert.equal((await admin.get(`/apps/enrollment/${a.id}`)).status, 404);
+  assert.equal((await admin.get('/admin/audit?action=enrollment.delete')).entries[0].details.applicantName, 'Delete Me');
+});
+
+test('history shows every step of an application', async () => {
+  const h = (await coord.get(`/apps/enrollment/${appId}/history`)).entries.map((e) => e.action).reverse();
+  for (const a of ['enrollment.create', 'enrollment.verified', 'enrollment.approved', 'enrollment.returned', 'enrollment.letter_upload', 'enrollment.pack_sent', 'enrollment.visa', 'enrollment.visa_document', 'enrollment.arrived']) assert.ok(h.includes(a), a);
+});
+
+test('the dashboard shows each person their own enrollment queue', async () => {
+  const w = Object.assign({}, ...(await coord.get('/me/dashboard')).widgets);
+  assert.equal(w.enrollment.role, 'coordinator');
+  assert.ok(w.enrollment.counts.awaiting_processing >= 1);
 });
 
 /* ---------- notifications ---------- */
 
 test('test notification, unread count, mark as read and preferences', async () => {
-  await eOfficer.post('/notifications/test');
-  let u = await eOfficer.get('/notifications/unread');
+  await coord.post('/notifications/test');
+  let u = await coord.get('/notifications/unread');
   assert.ok(u.unread >= 1);
-  await eOfficer.post(`/notifications/${u.latest.id}/read`);
-  assert.equal((await eOfficer.get('/notifications/unread')).unread, u.unread - 1);
-  await eOfficer.post('/notifications/read-all');
-  assert.equal((await eOfficer.get('/notifications/unread')).unread, 0);
-  const p = await eOfficer.get('/notifications/prefs');
+  await coord.post(`/notifications/${u.latest.id}/read`);
+  assert.equal((await coord.get('/notifications/unread')).unread, u.unread - 1);
+  await coord.post('/notifications/read-all');
+  assert.equal((await coord.get('/notifications/unread')).unread, 0);
+  const p = await coord.get('/notifications/prefs');
   assert.equal(p.prefs.system.inapp, true);
   p.prefs.system.inapp = false;
-  assert.equal((await eOfficer.put('/notifications/prefs', { prefs: p.prefs })).prefs.system.inapp, false);
+  assert.equal((await coord.put('/notifications/prefs', { prefs: p.prefs })).prefs.system.inapp, false);
 });
 
 test('push subscriptions can be registered and removed per device', async () => {
-  const { publicKey } = await eOfficer.get('/notifications/push/key');
+  const { publicKey } = await coord.get('/notifications/push/key');
   assert.ok(publicKey && publicKey.length > 60);
   const sub = { endpoint: 'https://push.example.invalid/abc123', keys: { p256dh: 'BOr7mE5Q3AzvJ1lU0sSgG2T1x2q7m9fKk0Q7Gk7h1tqyXc9Y2l3QwQq5Gm8Kc1Hk9Q0y6V2fZx1nY3vP4qL5mE', auth: 'aGVsbG8td29ybGQtMTIz' } };
-  assert.equal((await eOfficer.post('/notifications/push/subscribe', { subscription: sub })).pushDevices, 1);
-  assert.equal((await eOfficer.post('/notifications/push/subscribe', { subscription: { endpoint: 'x' } })).status, 400);
-  assert.equal((await eOfficer.post('/notifications/push/unsubscribe', { endpoint: sub.endpoint })).pushDevices, 0);
+  assert.equal((await coord.post('/notifications/push/subscribe', { subscription: sub })).pushDevices, 1);
+  assert.equal((await coord.post('/notifications/push/subscribe', { subscription: { endpoint: 'x' } })).status, 400);
+  assert.equal((await coord.post('/notifications/push/unsubscribe', { endpoint: sub.endpoint })).pushDevices, 0);
 });
 
 test('successful sign-ins and sign-outs are not logged (failed ones still are)', async () => {
   const c = client();
-  await c.login('enrollmentofficer@institution.local', 'Password123');
+  await c.login('coordinator@institution.local', 'Password123');
   await c.post('/auth/logout');
   assert.equal((await admin.get('/admin/audit?action=auth.login')).entries.length, 0);
   assert.equal((await admin.get('/admin/audit?action=auth.logout')).entries.length, 0);

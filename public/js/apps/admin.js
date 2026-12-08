@@ -33,6 +33,22 @@ const ACTIONS = {
   'enrollment.create': 'Enrollment application logged',
   'enrollment.update': 'Enrollment application edited',
   'enrollment.delete': 'Enrollment application deleted',
+  'enrollment.verified': 'Application verified and sent for approval',
+  'enrollment.verification_failed': 'Application failed verification',
+  'enrollment.approved': 'Application approved',
+  'enrollment.rejected': 'Application rejected',
+  'enrollment.letter_upload': 'ATII letter uploaded',
+  'enrollment.pack_sent': 'Application pack sent',
+  'enrollment.returned': 'Application sent back to coordinators',
+  'enrollment.visa': 'Visa status or arrival date updated',
+  'enrollment.visa_document': 'Visa document added',
+  'enrollment.applicant_stopped': 'Applicant stopped the follow-up emails',
+  'enrollment.arrived': 'Student marked as arrived',
+  'enrollment.settings': 'Enrollment settings changed',
+  'enrollment.check_add': 'Verification check added',
+  'enrollment.check_update': 'Verification check changed',
+  'enrollment.pack_document_add': 'Pack document added',
+  'enrollment.pack_document_remove': 'Pack document removed',
 };
 export const describeAction = (a) => ACTIONS[a] || a;
 
@@ -56,7 +72,8 @@ function describeDetails(e) {
   if (d.changes) parts.push(...Object.entries(d.changes).map(([k, c]) => (k === 'members'
     ? [c.added?.length ? `Members added: ${c.added.join(', ')}` : '', c.removed?.length ? `Members removed: ${c.removed.join(', ')}` : ''].filter(Boolean).join(' · ')
     : `${k}: ${v(c.from)} → ${v(c.to)}`)));
-  if (e.action === 'enrollment.create' || e.action === 'enrollment.delete') parts.push(`${d.reference} · ${d.applicantName} · Received ${d.receivedOn} · Status ${d.status}`);
+  if (e.action === 'enrollment.create' || e.action === 'enrollment.delete') parts.push(`${d.applicationNumber || d.reference} · ${d.applicantName} · Received ${d.receivedOn}${d.status ? ` · Status ${d.status}` : ''}`);
+  if (/^enrollment\.(verified|verification_failed|approved|rejected|returned|pack_sent)$/.test(e.action)) parts.push([d.applicationNumber && `Number ${d.applicationNumber}`, d.failed?.length && `Not fine: ${d.failed.join(', ')}`, d.reference && `ATII reference ${d.reference}`, (d.note || d.comment || d.reason) && `“${d.note || d.comment || d.reason}”`].filter(Boolean).join(' · '));
   if (e.action === 'audit.purge') parts.push(`${d.removed} ${d.what?.toLowerCase()} removed`);
   if (d.self) parts.push('(own profile)');
   if (d.role && typeof d.role === 'string' && e.action !== 'user.create') parts.push(`Role: ${d.role}`);

@@ -23,8 +23,13 @@ export async function dashboardView(el, ctx) {
 
   const stats = [];
   if (w.enrollment) {
-    const tone = { new: 'text-amber-600 bg-amber-50', in_progress: 'text-brand-700 bg-brand-50', closed: 'text-slate-500 bg-slate-100' };
-    for (const st of w.enrollment.statuses) stats.push(stat(`${st.label} applications`, w.enrollment.counts[st.key] ?? 0, 'enrollment', `#/app/enrollment?status=${st.key}`, tone[st.key]));
+    const e = w.enrollment;
+    const mine = { coordinator: ['awaiting_processing'], approver: ['awaiting_approval'], letters: ['awaiting_letter'] }[e.role] || ['awaiting_processing', 'awaiting_approval', 'awaiting_letter'];
+    for (const key of mine) {
+      const st = e.statuses.find((x) => x.key === key);
+      const n = e.counts[key] ?? 0;
+      stats.push(stat(st.label, n, 'enrollment', `#/app/enrollment?status=${key}`, n ? 'text-amber-600 bg-amber-50' : 'text-slate-500 bg-slate-100'));
+    }
   }
   if (w.users) stats.push(stat('Active users', `${w.users.active} / ${w.users.total}`, 'directory', '#/app/admin/users', 'text-violet-600 bg-violet-50'));
 

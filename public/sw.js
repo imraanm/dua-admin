@@ -4,7 +4,7 @@
  * decisions always come from the server.
  * Bump VERSION when you deploy changes to static files.
  */
-const VERSION = 'dua-v1';
+const VERSION = 'dua-v2-workflow';
 const SHELL = [
   '/', '/index.html', '/css/app.css', '/manifest.webmanifest',
   '/icons/icon.svg',

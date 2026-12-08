@@ -66,6 +66,8 @@ app.use(express.static(pub, {
     if (file.endsWith('.webmanifest')) res.setHeader('Content-Type', 'application/manifest+json');
   },
 }));
+// Pages for people without an account (e.g. applicants stopping reminder emails), at /p/<section>/...
+for (const sub of apps) if (sub.publicRouter) app.use(`/p/${sub.key}`, express.urlencoded({ extended: false, limit: '20kb' }), sub.publicRouter());
 app.get(/^\/(?!api\/).*/, (_req, res) => res.sendFile(path.join(pub, 'index.html')));
 
 // Housekeeping: purge expired sessions and reset tokens hourly

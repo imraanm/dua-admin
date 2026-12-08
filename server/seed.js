@@ -53,9 +53,9 @@ function seedNewAppRoles(fresh) {
  */
 const UPGRADES = [];
 
-function runUpgrades(fresh) {
+function runUpgrades(fresh, apps) {
   tx(() => seedNewAppRoles(fresh));
-  for (const u of UPGRADES) {
+  for (const u of [...UPGRADES, ...apps.flatMap((a) => a.upgrades || [])]) {
     if (isMarked(`upgrade:${u.id}`)) continue;
     tx(() => { if (!fresh) u.run(); mark(`upgrade:${u.id}`); });
     if (!fresh) console.log(`Upgrade applied: ${u.id}`);
@@ -64,7 +64,7 @@ function runUpgrades(fresh) {
 
 export async function seed(apps) {
   tx(syncSystemRole);
-  if (db.prepare('SELECT COUNT(*) AS n FROM users').get().n > 0) return runUpgrades(false);
+  if (db.prepare('SELECT COUNT(*) AS n FROM users').get().n > 0) return runUpgrades(false, apps);
 
   const adminHash = await hashPassword(config.adminPassword);
   const demoHash = config.seedDemo ? await hashPassword('Password123') : null;
@@ -89,18 +89,19 @@ export async function seed(apps) {
     const users = { admin: addUser(config.adminEmail, ADMIN_ROLE_NAME, ADMIN_ROLE_NAME, null, adminHash, !process.env.ADMIN_PASSWORD, ADMIN_ROLE) };
 
     if (config.seedDemo) {
-      users.enrollmentAdmin = addUser('enrollmentadmin@institution.local', 'Fatima Hendricks', 'Admissions Manager', '+27 21 555 0101', demoHash, false, 'enrollment_admin');
-      users.enrollmentOfficer = addUser('enrollmentofficer@institution.local', 'Ebrahim Davids', 'Admissions Officer', '+27 21 555 0102', demoHash, false, 'enrollment_officer');
-      // Both also get the Notice Board and Staff Directory, as individual grants (no role includes them)
-      for (const uid of [users.enrollmentAdmin, users.enrollmentOfficer]) {
+      users.coordinator = addUser('coordinator@institution.local', 'Fatima Hendricks', 'Admissions Coordinator', '+27 21 555 0101', demoHash, false, 'application_coordinator');
+      users.approver = addUser('approver@institution.local', 'Ebrahim Davids', 'Head of Admissions', '+27 21 555 0102', demoHash, false, 'approver');
+      users.letters = addUser('letters@institution.local', 'Nadia Isaacs', 'Admissions Administrator', '+27 21 555 0103', demoHash, false, 'letter_generator');
+      // They also get the Notice Board and Staff Directory, as individual grants (no role includes them)
+      for (const uid of [users.coordinator, users.approver, users.letters]) {
         for (const section of ['notices', 'directory']) db.prepare("INSERT INTO user_section_access (user_id, section, mode, set_by, set_at) VALUES (?, ?, 'grant', NULL, ?)").run(uid, section, ts);
       }
       for (const app of [...apps].sort((a, b) => (a.seedOrder ?? a.order) - (b.seedOrder ?? b.order))) app.seed?.({ users });
     }
   });
 
-  runUpgrades(true);
+  runUpgrades(true, apps);
   console.log(`\nFirst run: created ${ADMIN_ROLE_NAME} ${config.adminEmail}` +
     (process.env.ADMIN_PASSWORD ? '' : ` with password "${config.adminPassword}" (must be changed at first sign-in)`) +
-    (config.seedDemo ? '\nDemo users (password "Password123"): enrollmentadmin@institution.local, enrollmentofficer@institution.local' : '') + '\n');
+    (config.seedDemo ? '\nDemo users (password "Password123"): coordinator@institution.local, approver@institution.local, letters@institution.local' : '') + '\n');
 }
