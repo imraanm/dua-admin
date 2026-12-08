@@ -33,7 +33,7 @@ async function listView(el, ctx) {
   const st = ctx.query.status ?? defaultStatus(ctx);
   const q = ctx.query.q || '';
   const params = new URLSearchParams({ ...(st && { status: st }), ...(q && { q }) });
-  const { applications, statuses, counts, reminderAfterHours } = await api.get(`/apps/enrollment${params.size ? `?${params}` : ''}`);
+  const { applications, statuses, counts, reminderAfterHours, mail } = await api.get(`/apps/enrollment${params.size ? `?${params}` : ''}`);
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   const canCreate = ctx.can('enrollment.create');
   const go = (next) => {
@@ -46,7 +46,9 @@ async function listView(el, ctx) {
   mount(el, html`
     ${pageHeader('Enrollment Applications', 'Applications sent to the institution.', html`
       ${ctx.can('enrollment.settings') ? html`<a href="#/app/enrollment/settings" class="btn btn-secondary">${icon('admin', 'size-4')} Settings</a>` : ''}
+      ${mail ? html`<a href="#/app/enrollment/inbox" class="btn btn-secondary">${icon('mail', 'size-4')} Applications mailbox</a>` : ''}
       ${canCreate ? html`<button data-action="new" class="btn btn-primary">${icon('plus', 'size-4')} Log application</button>` : ''}`)}
+    ${mail?.attention ? html`<a href="#/app/enrollment/inbox" class="mb-4 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 hover:bg-amber-100">${icon('mail', 'size-4')} ${mail.attention} application email${mail.attention === 1 ? '' : 's'} could not be read automatically and need${mail.attention === 1 ? 's' : ''} your attention.</a>` : ''}
     <div class="mb-4 flex flex-col gap-3 xl:flex-row xl:items-center">
       <div class="flex flex-wrap gap-1.5">
         ${[...statuses.map((s) => ({ ...s, n: counts[s.key] ?? 0 })), { key: '', label: 'All', n: total }].map((s) => html`
@@ -283,6 +285,11 @@ async function detailView(el, ctx, id) {
             <div><dt class="text-slate-500">Logged by</dt><dd>${a.createdBy?.name || 'System'}</dd></div>
             ${a.notes ? html`<div class="sm:col-span-2"><dt class="text-slate-500">Notes</dt><dd class="whitespace-pre-line">${a.notes}</dd></div>` : ''}
           </dl>`)}
+        ${a.source === 'email' || a.formFields || a.applicationFiles.length ? section('From the application email', html`
+          ${a.mail ? html`<p class="text-sm text-slate-500">Received ${fmtDateTime(a.mail.received_at)}${a.mail.from_addr ? ` from ${a.mail.from_addr}` : ''}${a.mail.subject ? html` · <span class="text-slate-700">${a.mail.subject}</span>` : ''}</p>` : ''}
+          ${a.formFields && Object.keys(a.formFields).length ? html`<dl class="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${Object.entries(a.formFields).map(([k, v]) => html`
+            <div class="${String(v).length > 60 ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${k}</dt><dd class="whitespace-pre-line text-slate-900">${v}</dd></div>`)}</dl>` : ''}
+          ${a.applicationFiles.length ? html`<div class="mt-4"><p class="text-sm text-slate-500">Attachments</p><ul class="mt-1 space-y-1 text-sm">${a.applicationFiles.map((f) => html`<li>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</li>`)}</ul></div>` : ''}`) : ''}
         ${section('1. Verification (Application Coordinator)', verificationBody, canVerify ? 'ring-2 ring-brand-200' : '')}
         ${section('2. Approval (Approver)', decisionBody, canDecide ? 'ring-2 ring-brand-200' : '')}
         ${a.status !== 'rejected' && a.status !== 'failed_validation' ? section('3. ATII letter and application pack (ATII Letter Generator)', letterBody, canLetter ? 'ring-2 ring-brand-200' : '') : ''}
@@ -496,11 +503,80 @@ async function settingsView(el, ctx) {
   });
 }
 
+/* ---------- the applications mailbox: emails that need attention ---------- */
+
+async function inboxView(el, ctx) {
+  ctx.setTitle('Applications mailbox');
+  const { status: st, mails } = await api.get('/apps/enrollment/inbox');
+  const reload = () => inboxView(el, ctx);
+  mount(el, html`
+    <a href="#/app/enrollment" class="mb-4 inline-flex items-center gap-1 text-sm text-slate-500 hover:text-slate-800">${icon('chevronLeft', 'size-4')} Applications</a>
+    ${pageHeader('Applications mailbox', 'Application emails are read automatically and logged as awaiting processing. The ones that could not be read are listed here.', st.configured ? html`<button data-action="check" class="btn btn-secondary">${icon('refresh', 'size-4')} Check now</button>` : '')}
+    <section class="card mb-4 p-5 text-sm">
+      ${st.configured ? html`
+        <p><span class="text-slate-500">Mailbox:</span> <span class="font-medium">${st.mailbox}</span> · checked every ${Math.round(st.intervalSeconds / 60) || 1} min</p>
+        <p class="mt-1"><span class="text-slate-500">Last check:</span> ${st.lastRunAt ? fmtDateTime(st.lastRunAt) : 'not yet'}${st.last ? ` · ${st.last.applications} new, ${st.last.attention} need attention` : ''}</p>
+        ${st.lastError ? html`<p class="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700">${st.lastError}</p>` : ''}`
+      : html`<p class="text-slate-600">The applications mailbox is not set up yet, so applications are logged by hand. An administrator adds the <code>ENROLLMENT_IMAP_</code> settings to the <code>.env</code> file and restarts the app.</p>`}
+    </section>
+    <h2 class="mb-2 text-base font-semibold text-slate-900">Needs attention <span class="text-slate-400">${mails.length}</span></h2>
+    ${mails.length ? html`<ul class="space-y-3">${mails.map((m) => html`
+      <li class="card p-4" data-mail="${m.id}">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div class="min-w-0"><p class="font-medium text-slate-900">${m.subject || '(no subject)'}</p>
+            <p class="text-xs text-slate-500">${m.from || 'Unknown sender'} · ${fmtDateTime(m.receivedAt)}</p>
+            <p class="mt-1 text-sm text-amber-700">${m.problem}</p></div>
+          <button type="button" data-open-mail="${m.id}" class="btn btn-sm btn-secondary">Open</button>
+        </div>
+        <div data-mail-body class="hidden"></div>
+      </li>`)}</ul>` : emptyState('Nothing needs attention', 'Every application email so far was read automatically.')}`);
+
+  if (st.configured) on(el, 'click', '[data-action=check]', async (_e, b) => {
+    b.disabled = true;
+    try { const r = await api.post('/apps/enrollment/inbox/check'); toast(r.result.ok ? `Checked: ${r.result.applications} new application(s), ${r.result.attention} need attention.` : r.result.error, r.result.ok ? 'success' : 'error'); reload(); }
+    catch (err) { toast(err.message, 'error'); b.disabled = false; }
+  });
+
+  on(el, 'click', '[data-open-mail]', async (_e, b) => {
+    const li = b.closest('[data-mail]');
+    const box = $('[data-mail-body]', li);
+    if (!box.classList.contains('hidden')) { box.classList.add('hidden'); return; }
+    const { mail: m } = await api.get(`/apps/enrollment/inbox/${li.dataset.mail}`);
+    mount(box, html`
+      <pre class="mt-3 max-h-96 overflow-auto rounded-lg bg-slate-50 p-3 text-xs whitespace-pre-wrap text-slate-700">${m.body || '(empty)'}</pre>
+      ${m.attachments.length ? html`<p class="mt-2 text-xs text-slate-500">Attachments (saved on the application): ${m.attachments.map((a) => a.name).join(', ')}</p>` : ''}
+      <form data-create class="mt-4 space-y-4 border-t border-slate-100 pt-4" novalidate>
+        <p class="text-sm font-medium text-slate-900">Log it as an application</p>
+        ${detailsForm({ applicantName: m.fromName || '', email: m.fromEmail || '', receivedOn: m.receivedAt.slice(0, 10) })}
+        <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
+        <div class="flex flex-wrap justify-end gap-2">
+          <button type="button" data-dismiss class="btn btn-secondary">Not an application: dismiss</button>
+          <button type="submit" class="btn btn-primary">Log application</button>
+        </div>
+      </form>`);
+    box.classList.remove('hidden');
+    const f = $('[data-create]', box);
+    const fail = (err) => { const e = $('[data-error]', f); e.textContent = err.message; e.classList.remove('hidden'); };
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const r = await api.post(`/apps/enrollment/inbox/${m.id}/create`, { applicantName: f.applicantName.value, email: f.email.value, phone: f.phone.value, notes: f.notes.value });
+        toast('Application logged.'); ctx.navigate(`/app/enrollment/${r.application.id}`);
+      } catch (err) { fail(err); }
+    });
+    $('[data-dismiss]', f).addEventListener('click', async () => {
+      if (!(await confirmDialog({ title: 'Dismiss this email?', message: 'It will be removed from this list. It stays in the mailbox’s Processed folder.', confirmLabel: 'Dismiss' }))) return;
+      try { await api.post(`/apps/enrollment/inbox/${m.id}/dismiss`, {}); toast('Dismissed.'); reload(); } catch (err) { fail(err); }
+    });
+  });
+}
+
 export default {
   icon: 'enrollment',
   async render(el, ctx) {
     const [first] = ctx.path;
     if (first === 'settings') return settingsView(el, ctx);
+    if (first === 'inbox') return inboxView(el, ctx);
     if (first && /^\d+$/.test(first)) return detailView(el, ctx, Number(first));
     return listView(el, ctx);
   },

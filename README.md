@@ -41,8 +41,8 @@ it stays deleted.
 
 Tracks each application from the moment it arrives until the student arrives.
 
-1. **Awaiting processing.** An Application Coordinator logs the application (email intake is still to come: it
-   needs a sample email and the mailbox). Each gets an intake reference such as `ENR-2026-0001`.
+1. **Awaiting processing.** Application emails are read from the applications mailbox (see below) and logged
+   automatically; coordinators can also log one by hand. Each gets an intake reference such as `ENR-2026-0001`.
 2. **Verification.** The coordinator marks every check *fine* or *not fine*. If any is not fine, a note is required,
    the status becomes *Failed verification* and the applicant is emailed to re-apply. If all are fine, an
    application number is generated (stand-in format `APP-2026-0001`) and the Approvers are notified.
@@ -60,6 +60,14 @@ Tracks each application from the moment it arrives until the student arrives.
 Coordinators are reminded about applications waiting in *Awaiting processing* longer than the set time (48 hours,
 then every 24). Every email to the applicant is logged on the application, and every step is in its **History**
 and the audit log.
+
+**Applications mailbox.** Every 2 minutes the app reads the mailbox over IMAP (same pattern as Ifta Admin's question
+intake). The applicant's name, email and phone are read from the form's labels; every other labelled field is kept on
+the application as written, and attachments are saved on it. Read mails move to a `Processed` folder. Emails that
+can't be read are listed under **Applications mailbox → Needs attention**, where a coordinator logs or dismisses them.
+Settings in `.env`: `ENROLLMENT_IMAP_HOST`, `_PORT` (993), `_SECURE` (true), `_USER`, `_PASS`, `_MAILBOX` (INBOX),
+`_PROCESSED` (Processed; empty = leave mails in place), `_INTERVAL_SECONDS` (120). The field labels it recognises are
+in `server/apps/enrollment-mail.js` (`LABELS`) and will be tuned to the real application email.
 
 **Settings** (Institution Administrators): the verification checks, the pack documents, reminder and follow-up
 timing, the number prefix, the institution name, and the wording of every email to applicants.

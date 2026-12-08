@@ -35,6 +35,7 @@ import { registerJob } from '../jobs.js';
 import { httpError, requirePerm, str, intParam, date, oneOf } from '../middleware.js';
 import { localDate } from '../time.js';
 import { randomToken } from '../security.js';
+import * as intake from './enrollment-mail.js';
 
 export const STATUSES = [
   { key: 'awaiting_processing', label: 'Awaiting processing' },
@@ -172,6 +173,7 @@ const shape = (a, { full = false } = {}) => ({
   waitingSince: a.status === 'awaiting_processing' ? (a.returned_at || a.created_at) : null,
   visaStatus: a.visa_status, arrivalDate: a.arrival_date,
   returnedReason: a.status === 'awaiting_processing' && a.returned_at ? a.return_reason : null,
+  source: a.source || 'manual',
   ...(full && {
     verification: a.verified_at ? {
       by: person(a.verified_by, a.verified_by_name), at: a.verified_at,
@@ -184,6 +186,9 @@ const shape = (a, { full = false } = {}) => ({
     returned: a.returned_at ? { by: person(a.returned_by, a.returned_by_name), at: a.returned_at, reason: a.return_reason } : null,
     arrived: a.arrived_at ? { at: a.arrived_at, by: person(a.arrived_by, a.arrived_by_name) } : null,
     visaDocument: fileInfo(latestFile('visa', a.id)),
+    formFields: a.fields ? JSON.parse(a.fields) : null,
+    applicationFiles: db.prepare("SELECT * FROM enrollment_files WHERE kind = 'application' AND application_id = ? AND active = 1 ORDER BY id").all(a.id).map(fileInfo),
+    mail: a.mail_id ? db.prepare('SELECT id, from_addr, subject, received_at FROM enrollment_inbound_mails WHERE id = ?').get(a.mail_id) : null,
     visa: ['pack_sent', 'arrived'].includes(a.status) ? {
       status: a.visa_status, note: a.visa_note, updatedAt: a.visa_updated_at, arrivalDate: a.arrival_date,
       every: Number(getSettings().visaFollowUpDays) || 14,
@@ -218,6 +223,46 @@ function saveUpload(req, kind, applicationId = null) {
     VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`).run(kind, applicationId, name, String(req.headers['content-type'] || 'application/octet-stream').slice(0, 100), req.body.length, path.relative(filesDir(), path.join(dir, stored)), req.user?.id ?? null, now());
   return db.prepare('SELECT * FROM enrollment_files WHERE id = ?').get(Number(lastInsertRowid));
 }
+/** Saves a file that came with an application email (kind 'application'). */
+function saveBuffer(kind, applicationId, name, mime, content, userId = null) {
+  const clean = String(name || 'attachment').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim().slice(0, 150) || 'attachment';
+  const dir = path.join(filesDir(), `applications/${applicationId}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const stored = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${clean}`;
+  fs.writeFileSync(path.join(dir, stored), content);
+  db.prepare(`INSERT INTO enrollment_files (kind, application_id, name, mime, size, path, active, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`)
+    .run(kind, applicationId, clean, String(mime || 'application/octet-stream').slice(0, 100), content.length, path.relative(filesDir(), path.join(dir, stored)), userId, now());
+}
+
+/**
+ * Creates an application from an email: by the mail intake (req null), or by a coordinator from a mail that needed
+ * attention. The mail's attachments are saved on the application.
+ */
+function createFromMail(v, mail, attachments, req = null) {
+  const receivedOn = localDate(new Date(mail.receivedAt));
+  const ts = now();
+  return tx(() => {
+    const reference = nextReference(receivedOn);
+    const fields = v.fields && Object.keys(v.fields).length ? JSON.stringify(v.fields) : null;
+    const id = Number(db.prepare(`INSERT INTO enrollment_applications
+      (reference, applicant_name, email, phone, received_on, status, notes, created_by, created_at, updated_at, source, mail_id, fields)
+      VALUES (?, ?, ?, ?, ?, 'awaiting_processing', ?, ?, ?, ?, 'email', ?, ?)`)
+      .run(reference, v.name, v.email ?? null, v.phone ?? null, receivedOn, v.notes ?? null, req?.user?.id ?? null, ts, ts, mail.id ?? null, fields).lastInsertRowid);
+    for (const att of attachments) saveBuffer('application', id, att.filename, att.contentType, att.content, req?.user?.id ?? null);
+    const a = get(id);
+    const details = { reference, applicantName: a.applicant_name, receivedOn, via: 'email', subject: mail.subject || null, attachments: attachments.map((x) => x.filename || 'attachment') };
+    if (req) audit(req, 'enrollment.create', { targetType: TARGET, targetId: id, targetLabel: label(a), details });
+    else audit(null, 'enrollment.create', { actor: { id: null, name: 'Mail intake', email: 'system' }, targetType: TARGET, targetId: id, targetLabel: label(a), details });
+    if (!req) {
+      for (const uid of usersWithPermission('enrollment.validate')) {
+        notify(uid, { type: 'enrollment_received', title: `New application from ${a.applicant_name}`, body: `Received by email${mail.subject ? `: ${mail.subject}` : ''}`, link: `#/app/enrollment/${id}` });
+      }
+    }
+    return id;
+  });
+}
+intake.setApplicationCreator((v, mail, attachments) => createFromMail(v, mail, attachments));
+
 const attachment = (f) => ({ filename: f.name, path: path.join(filesDir(), f.path), contentType: f.mime });
 const upload = express.raw({ type: () => true, limit: '25mb' });
 
@@ -447,6 +492,7 @@ export default {
     enrollment_returned: 'Applications sent back to coordinators',
     enrollment_optout: 'Applicants who stop the visa reminders',
     enrollment_visa: 'Applicants who update their visa status or arrival date',
+    enrollment_received: 'New applications received by email, and emails that need attention',
   },
   schema: `
     CREATE TABLE IF NOT EXISTS enrollment_applications (
@@ -526,6 +572,10 @@ export default {
     add('followup_token_expires_at', 'TEXT');
     add('arrived_at', 'TEXT');
     add('arrived_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+    add('source', "TEXT NOT NULL DEFAULT 'manual'"); // manual | email
+    add('mail_id', 'INTEGER');
+    add('fields', 'TEXT'); // the application form's other details, as written: {label: value}
+    db.exec(intake.MAIL_SCHEMA);
     const ecols = db.prepare('PRAGMA table_info(enrollment_emails)').all().map((c) => c.name);
     if (!ecols.includes('attachments')) db.exec('ALTER TABLE enrollment_emails ADD COLUMN attachments TEXT');
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_enrollment_number ON enrollment_applications(application_number)');
@@ -564,6 +614,48 @@ export default {
 
   router() {
     const r = Router();
+
+    /* ----- mail intake: mails that need attention ----- */
+    const mailShape = (m, full = false) => ({
+      id: m.id, receivedAt: m.received_at, from: m.from_addr, fromName: m.from_name, fromEmail: m.from_email, subject: m.subject,
+      status: m.status, problem: m.problem, applicationId: m.application_id, dismissReason: m.dismiss_reason, decidedAt: m.decided_at,
+      ...(full && { body: m.body_text }),
+    });
+    r.get('/inbox', requirePerm('enrollment.create'), (req, res) => {
+      const mails = db.prepare("SELECT * FROM enrollment_inbound_mails WHERE status = 'attention' ORDER BY received_at DESC").all();
+      res.json({ status: intake.mailStatus(), mails: mails.map((m) => mailShape(m)) });
+    });
+    r.post('/inbox/check', requirePerm('enrollment.create'), async (req, res) => {
+      if (!intake.mailConfigured()) throw httpError(400, 'The applications mailbox is not set up yet. Add the ENROLLMENT_IMAP_ settings to the .env file and restart.');
+      res.json({ result: await intake.checkMailbox(), status: intake.mailStatus() });
+    });
+    const loadMail = (req) => {
+      const m = db.prepare('SELECT * FROM enrollment_inbound_mails WHERE id = ?').get(intParam(req.params.mailId, 'mail'));
+      if (!m) throw httpError(404, 'Email not found.');
+      return m;
+    };
+    r.get('/inbox/:mailId', requirePerm('enrollment.create'), async (req, res) => {
+      const m = loadMail(req);
+      const atts = await intake.mailAttachments(m.id);
+      res.json({ mail: { ...mailShape(m, true), attachments: atts.map((x) => ({ name: x.filename || 'attachment', size: x.content.length })) } });
+    });
+    r.post('/inbox/:mailId/create', requirePerm('enrollment.create'), async (req, res) => {
+      const m = loadMail(req);
+      if (m.status !== 'attention') throw httpError(409, 'This email has already been dealt with.');
+      const v = readInput(req.body || {}, true);
+      const atts = await intake.mailAttachments(m.id);
+      const id = createFromMail({ name: v.applicantName, email: v.email, phone: v.phone, notes: v.notes }, { id: m.id, receivedAt: m.received_at, subject: m.subject }, atts, req);
+      db.prepare("UPDATE enrollment_inbound_mails SET status = 'entered', application_id = ?, decided_by = ?, decided_at = ? WHERE id = ?").run(id, req.user.id, now(), m.id);
+      res.status(201).json({ application: shape(get(id), { full: true }) });
+    });
+    r.post('/inbox/:mailId/dismiss', requirePerm('enrollment.create'), (req, res) => {
+      const m = loadMail(req);
+      if (m.status !== 'attention') throw httpError(409, 'This email has already been dealt with.');
+      const reason = str(req.body?.reason, { field: 'Reason', max: 500 }) || null;
+      db.prepare("UPDATE enrollment_inbound_mails SET status = 'dismissed', dismiss_reason = ?, decided_by = ?, decided_at = ? WHERE id = ?").run(reason, req.user.id, now(), m.id);
+      audit(req, 'enrollment.mail_dismissed', { targetType: 'enrollment_mail', targetId: m.id, targetLabel: m.from_addr || m.subject || 'Email', details: { subject: m.subject, from: m.from_addr, reason } });
+      res.json({ ok: true });
+    });
     const load = (req) => {
       const a = get(intParam(req.params.id));
       if (!a) throw httpError(404, 'Application not found.');
@@ -582,7 +674,8 @@ export default {
       const order = ['awaiting_processing', 'awaiting_approval', 'awaiting_letter'].includes(req.query.status) ? 'a.created_at ASC, a.id ASC' : 'a.received_on DESC, a.id DESC';
       const rows = db.prepare(`${SELECT} ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY ${order}`).all(...args);
       const s = getSettings();
-      res.json({ applications: rows.map((a) => shape(a)), statuses: STATUSES, counts: counts(), reminderAfterHours: s.reminderAfterHours });
+      res.json({ applications: rows.map((a) => shape(a)), statuses: STATUSES, counts: counts(), reminderAfterHours: s.reminderAfterHours,
+        mail: req.can('enrollment.create') ? { configured: intake.mailConfigured(), attention: intake.mailStatus().attention } : null });
     });
 
     /* settings (registered before /:id) */
@@ -982,6 +1075,15 @@ export default {
   },
 
   registerJobs() {
+    registerJob({
+      key: 'enrollment.mail-intake',
+      name: 'Applications mailbox check',
+      description: 'Reads new application emails from the applications mailbox and logs them as applications awaiting processing.',
+      everyMinutes: Math.max(1, Math.round(intake.mailConfig().intervalSeconds / 60)),
+      ready: () => intake.mailConfigured() || 'Not set up: add the ENROLLMENT_IMAP_ settings to the .env file and restart.',
+      run: () => intake.checkMailbox(),
+      summarize: (s) => (s.ok === false ? s.error : s.fetched ? `${s.applications} new, ${s.attention} need attention, ${s.duplicates} already known` : 'No new mail'),
+    });
     registerJob({
       key: 'enrollment.reminders',
       name: 'Enrollment reminders',

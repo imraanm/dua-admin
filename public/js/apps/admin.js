@@ -44,6 +44,8 @@ const ACTIONS = {
   'enrollment.visa_document': 'Visa document added',
   'enrollment.applicant_stopped': 'Applicant stopped the follow-up emails',
   'enrollment.arrived': 'Student marked as arrived',
+  'enrollment.mail_attention': 'Application email needs attention',
+  'enrollment.mail_dismissed': 'Application email dismissed',
   'enrollment.settings': 'Enrollment settings changed',
   'enrollment.check_add': 'Verification check added',
   'enrollment.check_update': 'Verification check changed',

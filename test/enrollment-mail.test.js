@@ -1,0 +1,152 @@
+/**
+ * Enrollment mail intake: reading an application form out of an email, and the full mailbox round trip against a
+ * local test IMAP server (hoodiecrow). The sample mails are made up until a real application email is available.
+ */
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import hoodiecrow from 'hoodiecrow-imap';
+import { ImapFlow } from 'imapflow';
+
+const UNIT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'dua-mail-unit-'));
+process.env.DATA_DIR = UNIT_DIR;
+const mail = await import('../server/apps/enrollment-mail.js');
+
+const FORM = [
+  'From: Website <wordpress@institution.example>',
+  'Reply-To: Hamza Ally <hamza@example.com>',
+  'To: applications@institution.example',
+  'Subject: New application: Hamza Ally',
+  'Message-ID: <form-1@institution.example>',
+  'Date: Mon, 7 Dec 2026 10:00:00 +0200',
+  'MIME-Version: 1.0',
+  'Content-Type: multipart/mixed; boundary="b1"',
+  '',
+  '--b1',
+  'Content-Type: text/html; charset=utf-8',
+  '',
+  '<table><tr><td><b>First name:</b></td><td>Hamza</td></tr><tr><td><b>Surname:</b></td><td>Ally</td></tr>',
+  '<tr><td><b>Email:</b></td><td>Hamza@Example.com</td></tr><tr><td><b>Cell number:</b></td><td>+27 82 555 0123</td></tr>',
+  '<tr><td><b>Country:</b></td><td>Malawi</td></tr><tr><td><b>Course:</b></td><td>&#39;Alimiyyah</td></tr>',
+  '<tr><td><b>Previous studies:</b></td><td><p>Hifz completed.</p><p>Two years of Arabic.</p></td></tr></table>',
+  '--b1',
+  'Content-Type: application/pdf; name="passport.pdf"',
+  'Content-Disposition: attachment; filename="passport.pdf"',
+  'Content-Transfer-Encoding: base64',
+  '',
+  Buffer.from('%PDF passport').toString('base64'),
+  '--b1--',
+  '',
+].join('\r\n');
+const PLAIN = 'From: Someone <someone@example.com>\r\nSubject: Question about fees\r\nMessage-ID: <q-1@example.com>\r\nDate: Mon, 7 Dec 2026 11:00:00 +0200\r\n\r\nHi, how much are the fees?\r\n';
+
+test('reads the applicant and keeps the other form fields as written', async () => {
+  const { simpleParser } = await import('mailparser');
+  const p = await simpleParser(FORM);
+  const r = mail.applicationFromMail({ html: p.html, text: p.text, replyTo: p.replyTo.value[0].address });
+  assert.equal(r.problem, undefined);
+  assert.deepEqual(r.application, {
+    name: 'Hamza Ally', email: 'hamza@example.com', phone: '+27 82 555 0123',
+    fields: { Country: 'Malawi', Course: '\'Alimiyyah', 'Previous studies': 'Hifz completed.\nTwo years of Arabic.' },
+  });
+});
+
+test('one-line "Label: value" text works too; a mistyped email falls back to Reply-To', () => {
+  const r = mail.applicationFromMail({ text: 'Full name: Sara Moosa\nEmail: sara at example\nMessage: I would like to apply.', replyTo: 'sara@example.com' });
+  assert.equal(r.application.name, 'Sara Moosa');
+  assert.equal(r.application.email, 'sara@example.com');
+  assert.equal(r.application.fields['Email (as typed)'], 'sara at example');
+  assert.equal(r.application.fields.Message, 'I would like to apply.');
+});
+
+test('an ordinary email is not an application', () => {
+  assert.match(mail.applicationFromMail({ text: 'Hi, how much are the fees?' }).problem, /does not look like an application/);
+});
+
+/* ---------- the mailbox round trip ---------- */
+
+const IMAP_PORT = 15300 + Math.floor(Math.random() * 500);
+const PORT = 4600 + Math.floor(Math.random() * 300);
+const BASE = `http://localhost:${PORT}`;
+const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'dua-mail-'));
+let imap;
+let server;
+
+before(async () => {
+  imap = hoodiecrow({
+    plugins: ['ID', 'IDLE', 'ENABLE', 'UNSELECT', 'SPECIAL-USE', 'MOVE', 'UIDPLUS', 'LITERALPLUS', 'SASL-IR', 'AUTH-PLAIN'],
+    storage: { INBOX: { messages: [
+      { raw: FORM, internaldate: '07-Dec-2026 10:00:00 +0200' },
+      { raw: FORM, internaldate: '07-Dec-2026 10:01:00 +0200' }, // the same mail twice
+      { raw: PLAIN, internaldate: '07-Dec-2026 11:00:00 +0200' },
+    ] } },
+  });
+  await new Promise((r) => imap.listen(IMAP_PORT, r));
+  server = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server/index.js'], {
+    env: {
+      ...process.env, PORT: String(PORT), DATA_DIR, APP_URL: BASE, SMTP_HOST: '', JOBS_DISABLED: 'true',
+      ENROLLMENT_IMAP_HOST: '127.0.0.1', ENROLLMENT_IMAP_PORT: String(IMAP_PORT), ENROLLMENT_IMAP_SECURE: 'false',
+      ENROLLMENT_IMAP_USER: 'testuser', ENROLLMENT_IMAP_PASS: 'testpass',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  for (let i = 0; i < 50; i++) {
+    try { if ((await fetch(`${BASE}/api/health`)).ok) return; } catch { /* starting */ }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error('server did not start');
+});
+after(() => { server?.kill(); imap?.close?.(); fs.rmSync(DATA_DIR, { recursive: true, force: true }); fs.rmSync(UNIT_DIR, { recursive: true, force: true }); });
+
+let cookie = '';
+const call = async (method, p, body) => {
+  const res = await fetch(`${BASE}/api${p}`, { method, headers: { 'X-Requested-With': 'fetch', ...(body ? { 'Content-Type': 'application/json' } : {}), ...(cookie ? { Cookie: cookie } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  const set = res.headers.get('set-cookie');
+  if (set) cookie = set.split(';')[0];
+  return { status: res.status, ...(await res.json().catch(() => ({}))) };
+};
+
+test('the mailbox check logs applications, skips duplicates and lists the rest as needing attention', async () => {
+  assert.equal((await call('POST', '/auth/login', { email: 'coordinator@institution.local', password: 'Password123' })).status, 200);
+  const r = await call('POST', '/apps/enrollment/inbox/check');
+  assert.equal(r.result.ok, true, r.result.error);
+  assert.deepEqual({ a: r.result.applications, n: r.result.attention, d: r.result.duplicates }, { a: 1, n: 1, d: 1 });
+
+  const list = await call('GET', '/apps/enrollment?q=Hamza');
+  assert.equal(list.applications.length, 1);
+  assert.equal(list.mail.attention, 1);
+  const a = (await call('GET', `/apps/enrollment/${list.applications[0].id}`)).application;
+  assert.equal(a.status, 'awaiting_processing');
+  assert.equal(a.source, 'email');
+  assert.equal(a.email, 'hamza@example.com');
+  assert.equal(a.receivedOn, '2026-12-07');
+  assert.equal(a.formFields.Country, 'Malawi');
+  assert.equal(a.applicationFiles[0].name, 'passport.pdf');
+  const file = await fetch(`${BASE}/api/apps/enrollment/files/${a.applicationFiles[0].id}`, { headers: { Cookie: cookie } });
+  assert.equal(await file.text(), '%PDF passport');
+  assert.ok((await call('GET', '/notifications')).notifications.some((x) => x.type === 'enrollment_received'));
+
+  // Everything read was moved to Processed
+  const c = new ImapFlow({ host: '127.0.0.1', port: IMAP_PORT, secure: false, auth: { user: 'testuser', pass: 'testpass' }, logger: false });
+  await c.connect();
+  assert.equal((await c.status('INBOX', { messages: true })).messages, 0);
+  assert.equal((await c.status('Processed', { messages: true })).messages, 3);
+  await c.logout();
+});
+
+test('a coordinator logs an unreadable email by hand, or dismisses it', async () => {
+  const { mails } = await call('GET', '/apps/enrollment/inbox');
+  assert.equal(mails.length, 1);
+  const m = (await call('GET', `/apps/enrollment/inbox/${mails[0].id}`)).mail;
+  assert.match(m.body, /how much are the fees/);
+  assert.equal(m.fromEmail, 'someone@example.com');
+  assert.equal((await call('POST', `/apps/enrollment/inbox/${m.id}/create`, {})).status, 400); // name required
+  const a = (await call('POST', `/apps/enrollment/inbox/${m.id}/create`, { applicantName: 'Some One', email: 'someone@example.com' })).application;
+  assert.equal(a.source, 'email');
+  assert.equal(a.createdBy.name, 'Fatima Hendricks');
+  assert.equal((await call('POST', `/apps/enrollment/inbox/${m.id}/dismiss`, {})).status, 409);
+  assert.equal((await call('GET', '/apps/enrollment/inbox')).mails.length, 0);
+});
