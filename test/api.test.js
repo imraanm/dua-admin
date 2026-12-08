@@ -442,6 +442,9 @@ test('settings: checks and emails can be changed and are audited', async () => {
   assert.equal(s.settings.visaFollowUpDays, 14);
   assert.equal((await admin.post('/apps/enrollment/settings/checks', { label: 'Proof of address attached' })).status, 201);
   assert.ok((await admin.get('/apps/enrollment/settings')).checks.some((c) => c.label === 'Proof of address attached'));
+  const added = (await admin.get('/apps/enrollment/settings')).checks.find((c) => c.label === 'Proof of address attached');
+  await admin.patch(`/apps/enrollment/settings/checks/${added.id}`, { documents: 'Proof of address,  Address ' });
+  assert.deepEqual((await admin.get('/apps/enrollment/settings')).checks.find((c) => c.id === added.id).documents, ['Proof of address', 'Address']);
   const r = await admin.put('/apps/enrollment/settings', { emails: { rejected: { subject: 'About {{applicationNumber}}', body: 'Sorry {{applicantName}}.' } } });
   assert.equal(r.settings.emails.rejected.subject, 'About {{applicationNumber}}');
   assert.equal((await admin.put('/apps/enrollment/settings', { visaFollowUpDays: 0 })).status, 400);

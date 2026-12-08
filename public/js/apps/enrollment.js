@@ -14,10 +14,24 @@ const FIELD = { applicantName: 'Applicant', email: 'Email', phone: 'Phone', rece
 const EMAIL_STATUS = { sent: ['Sent', 'green'], saved: ['Saved, not sent (email not set up)', 'amber'], failed: ['Failed', 'red'], no_address: ['Not sent: no email address', 'amber'] };
 const EMAIL_KIND = { failed_validation: 'Failed verification', rejected: 'Rejected', pack: 'Application pack', visa_followup: 'Visa follow-up', arrival: 'Arrival date and visa' };
 // A form answer; a file answer reads "name (https://link)" and becomes a link to the file on the website
-const formValue = (v) => html`${String(v).split('\n').map((line) => {
+// Opens the copy saved from the email when there is one, otherwise the file on the website.
+const formValue = (v, files = []) => html`${String(v).split('\n').map((line) => {
   const m = /^(.*) \((https:\/\/[^\s)]+)\)$/.exec(line);
-  return m ? html`<span class="block">${icon('paperclip', 'size-3.5 inline text-slate-400')} <a href="${m[2]}" target="_blank" rel="noopener noreferrer" class="text-brand-700 hover:underline">${m[1]}</a></span>` : html`<span class="block">${line}</span>`;
+  if (!m) return html`<span class="block">${line}</span>`;
+  const saved = files.find((f) => f.name.toLowerCase() === m[1].trim().toLowerCase());
+  return html`<span class="block">${icon('paperclip', 'size-3.5 inline text-slate-400')} <a href="${saved ? `/api/apps/enrollment/files/${saved.id}` : m[2]}" ${saved ? '' : 'target="_blank" rel="noopener noreferrer"'} class="text-brand-700 hover:underline">${m[1]}</a></span>`;
 })}`;
+/** The form answers a check is about (its `documents` match the start of a form label), shown under the check. */
+function checkAnswers(a, c) {
+  const tokens = (c.documents || []).map((t) => t.toLowerCase());
+  if (!tokens.length) return '';
+  const rows = [];
+  if (tokens.includes('applicant name')) rows.push(['Applicant name', a.applicantName]);
+  for (const [k, v] of Object.entries(a.formFields || {})) if (tokens.some((t) => k.toLowerCase().startsWith(t))) rows.push([k, v]);
+  if (!rows.length) return html`<p class="mt-2 text-xs text-slate-400">No matching answers or documents on this application.</p>`;
+  return html`<dl class="mt-2 space-y-1.5 rounded-md bg-slate-50 px-3 py-2 text-sm">${rows.map(([k, v]) => html`
+    <div class="sm:flex sm:gap-3"><dt class="shrink-0 text-xs text-slate-500 sm:w-44 sm:pt-0.5">${k}</dt><dd class="min-w-0 break-words text-slate-900">${formValue(v, a.applicationFiles)}</dd></div>`)}</dl>`;
+}
 const fileLink = (f) => html`<a href="/api/apps/enrollment/files/${f.id}" class="text-brand-700 hover:underline">${f.name}</a> <span class="text-xs text-slate-400">${Math.max(1, Math.round(f.size / 1024))} KB</span>`;
 
 const localToday = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
@@ -165,9 +179,9 @@ async function detailView(el, ctx, id) {
       <p class="text-sm text-slate-600">Check each point and mark whether it is fine. If any point is not fine, the application fails verification and the applicant is emailed to re-apply.</p>
       <ul class="divide-y divide-slate-200 rounded-lg border border-slate-200">
         ${checks.map((c) => html`
-          <li class="flex flex-col gap-2 p-3 sm:flex-row sm:items-center">
-            <div class="min-w-0 flex-1"><div class="text-sm font-medium text-slate-900">${c.label}</div>${c.description ? html`<div class="text-xs text-slate-500">${c.description}</div>` : ''}</div>
-            <div class="flex gap-2" role="radiogroup" aria-label="${c.label}">
+          <li class="flex flex-col gap-2 p-3 sm:flex-row sm:items-start">
+            <div class="min-w-0 flex-1"><div class="text-sm font-medium text-slate-900">${c.label}</div>${c.description ? html`<div class="text-xs text-slate-500">${c.description}</div>` : ''}${checkAnswers(a, c)}</div>
+            <div class="flex shrink-0 gap-2" role="radiogroup" aria-label="${c.label}">
               <label class="btn btn-secondary btn-sm cursor-pointer has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-50 has-[:checked]:text-emerald-800"><input type="radio" class="sr-only" name="c${c.id}" value="yes"> ${icon('check', 'size-3.5')} Fine</label>
               <label class="btn btn-secondary btn-sm cursor-pointer has-[:checked]:border-rose-400 has-[:checked]:bg-rose-50 has-[:checked]:text-rose-800"><input type="radio" class="sr-only" name="c${c.id}" value="no"> ${icon('x', 'size-3.5')} Not fine</label>
             </div>
@@ -293,7 +307,7 @@ async function detailView(el, ctx, id) {
         ${a.source === 'email' || a.formFields || a.applicationFiles.length ? section('From the application email', html`
           ${a.mail ? html`<p class="text-sm text-slate-500">Received ${fmtDateTime(a.mail.received_at)}${a.mail.from_addr ? ` from ${a.mail.from_addr}` : ''}${a.mail.subject ? html` · <span class="text-slate-700">${a.mail.subject}</span>` : ''}</p>` : ''}
           ${a.formFields && Object.keys(a.formFields).length ? html`<dl class="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${Object.entries(a.formFields).map(([k, v]) => html`
-            <div class="${String(v).length > 60 ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${k}</dt><dd class="text-slate-900">${formValue(v)}</dd></div>`)}</dl>` : ''}
+            <div class="${String(v).length > 60 ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${k}</dt><dd class="text-slate-900">${formValue(v, a.applicationFiles)}</dd></div>`)}</dl>` : ''}
           ${a.applicationFiles.length ? html`<div class="mt-4"><p class="text-sm text-slate-500">Attachments</p><ul class="mt-1 space-y-1 text-sm">${a.applicationFiles.map((f) => html`<li>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</li>`)}</ul></div>` : ''}`) : ''}
         ${section('1. Verification (Application Coordinator)', verificationBody, canVerify ? 'ring-2 ring-brand-200' : '')}
         ${section('2. Approval (Approver)', decisionBody, canDecide ? 'ring-2 ring-brand-200' : '')}
@@ -426,7 +440,7 @@ async function settingsView(el, ctx) {
         <ul class="divide-y divide-slate-200 rounded-lg border border-slate-200">
           ${checks.map((c) => html`
             <li class="flex items-start gap-3 p-3 ${c.active ? '' : 'opacity-60'}">
-              <div class="min-w-0 flex-1"><div class="text-sm font-medium">${c.label}</div>${c.description ? html`<div class="text-xs text-slate-500">${c.description}</div>` : ''}</div>
+              <div class="min-w-0 flex-1"><div class="text-sm font-medium">${c.label}</div>${c.description ? html`<div class="text-xs text-slate-500">${c.description}</div>` : ''}${c.documents.length ? html`<div class="mt-1 text-xs text-slate-500">Shows: ${c.documents.join(', ')}</div>` : ''}</div>
               <button type="button" data-check-edit="${c.id}" class="btn btn-ghost p-1.5" aria-label="Edit">${icon('pencil', 'size-4')}</button>
               <button type="button" data-check-toggle="${c.id}" class="btn btn-secondary btn-sm">${c.active ? 'Switch off' : 'Switch on'}</button>
             </li>`)}
@@ -497,12 +511,13 @@ async function settingsView(el, ctx) {
     mount(li, html`<form class="flex w-full flex-col gap-2">
       <input name="label" class="input" value="${c.label}" maxlength="200" required>
       <input name="description" class="input" value="${c.description || ''}" maxlength="500" placeholder="Description (optional)">
+      <label class="block"><span class="label">Show these form answers and documents under the check <span class="opt">(start of each form label, comma-separated)</span></span><input name="documents" class="input" value="${c.documents.join(', ')}" maxlength="500" placeholder="e.g. Applicant name, ID Copy, Passport"></label>
       <div class="flex justify-end gap-2"><button type="button" data-cancel class="btn btn-secondary btn-sm">Cancel</button><button class="btn btn-primary btn-sm">Save</button></div>
     </form>`);
     $('[data-cancel]', li).addEventListener('click', reload);
     $('form', li).addEventListener('submit', async (e) => {
       e.preventDefault();
-      try { await api.patch(`/apps/enrollment/settings/checks/${c.id}`, { label: e.target.label.value, description: e.target.description.value }); reload(); } catch (err) { toast(err.message, 'error'); }
+      try { await api.patch(`/apps/enrollment/settings/checks/${c.id}`, { label: e.target.label.value, description: e.target.description.value, documents: e.target.documents.value }); reload(); } catch (err) { toast(err.message, 'error'); }
     });
   });
 }

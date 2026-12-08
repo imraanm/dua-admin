@@ -143,12 +143,16 @@ function getSettings() {
 const saveSettings = (s) => db.prepare("INSERT INTO enrollment_settings (key, value) VALUES ('settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(s));
 
 // The verification checks Imraan gave (8 Dec 2026). Administrators can change them under Settings.
+// The third value lists the form answers shown under the check, so the coordinator sees the documents next to it:
+// each matches the start of a form label ("Applicant name" is the application's own name).
 const SAMPLE_CHECKS = [
-  ['Name and surname match the documents', 'The name and surname on the form match those on the uploaded ID or passport copy and the other documents.'],
-  ['ID or passport number matches', 'The ID number or passport number on the form matches the uploaded ID or passport copy.'],
-  ['Previous academic records verified', 'The previous institute’s report cards or academic records are uploaded and in order.'],
-  ['Letter of recommendation verified', 'The letter of recommendation is uploaded and in order.'],
+  ['Name and surname match the documents', 'The name and surname on the form match those on the uploaded ID or passport copy and the other documents.', 'Applicant name, ID Copy, Passport'],
+  ['ID or passport number matches', 'The ID number or passport number on the form matches the uploaded ID or passport copy.', 'ID Number, ID Copy, Passport'],
+  ['Previous academic records verified', 'The previous institute’s report cards or academic records are uploaded and in order.', 'Previous Institute, Previous Institues, Previous Studies'],
+  ['Letter of recommendation verified', 'The letter of recommendation is uploaded and in order.', 'Letter of recommendation'],
 ];
+const docList = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
+const checkShape = (c) => ({ id: c.id, label: c.label, description: c.description, documents: docList(c.documents) });
 const PLACEHOLDER_CHECKS = ['Applicant details are complete', 'Required documents are attached', 'Applicant meets the entry requirements'];
 const activeChecks = () => db.prepare('SELECT * FROM enrollment_checks WHERE active = 1 ORDER BY sort, id').all();
 
@@ -577,18 +581,26 @@ export default {
     add('mail_id', 'INTEGER');
     add('fields', 'TEXT'); // the application form's other details, as written: {label: value}
     db.exec(intake.MAIL_SCHEMA);
+    if (!db.prepare('PRAGMA table_info(enrollment_checks)').all().some((c) => c.name === 'documents')) db.exec('ALTER TABLE enrollment_checks ADD COLUMN documents TEXT');
     const ecols = db.prepare('PRAGMA table_info(enrollment_emails)').all().map((c) => c.name);
     if (!ecols.includes('attachments')) db.exec('ALTER TABLE enrollment_emails ADD COLUMN attachments TEXT');
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_enrollment_number ON enrollment_applications(application_number)');
     // The first version's placeholder statuses
     db.exec(`UPDATE enrollment_applications SET status = 'awaiting_processing' WHERE status NOT IN (${STATUS_KEYS.map((k) => `'${k}'`).join(',')})`);
     if (!db.prepare('SELECT 1 FROM enrollment_checks LIMIT 1').get()) {
-      const ins = db.prepare('INSERT INTO enrollment_checks (label, description, sort, active, created_at) VALUES (?, ?, ?, 1, ?)');
-      SAMPLE_CHECKS.forEach(([l, d], i) => ins.run(l, d, i + 1, now()));
+      const ins = db.prepare('INSERT INTO enrollment_checks (label, description, sort, active, created_at, documents) VALUES (?, ?, ?, 1, ?, ?)');
+      SAMPLE_CHECKS.forEach(([l, d, docs], i) => ins.run(l, d, i + 1, now(), docs));
     }
   },
 
   upgrades: [
+    {
+      // The real checks show their documents
+      id: 'enrollment-check-documents',
+      run() {
+        for (const [l, , docs] of SAMPLE_CHECKS) db.prepare('UPDATE enrollment_checks SET documents = ? WHERE label = ? AND documents IS NULL').run(docs, l);
+      },
+    },
     {
       // The placeholder checks of the first version give way to the real ones, unless an administrator changed them
       id: 'enrollment-real-checks',
@@ -596,8 +608,8 @@ export default {
         const rows = db.prepare('SELECT label FROM enrollment_checks').all().map((r) => r.label);
         if (rows.length !== PLACEHOLDER_CHECKS.length || !rows.every((l) => PLACEHOLDER_CHECKS.includes(l))) return;
         db.prepare('UPDATE enrollment_checks SET active = 0').run();
-        const ins = db.prepare('INSERT INTO enrollment_checks (label, description, sort, active, created_at) VALUES (?, ?, ?, 1, ?)');
-        SAMPLE_CHECKS.forEach(([l, d], i) => ins.run(l, d, 10 + i, now()));
+        const ins = db.prepare('INSERT INTO enrollment_checks (label, description, sort, active, created_at, documents) VALUES (?, ?, ?, 1, ?, ?)');
+        SAMPLE_CHECKS.forEach(([l, d, docs], i) => ins.run(l, d, 10 + i, now(), docs));
       },
     },
     {
@@ -693,7 +705,7 @@ export default {
     /* settings (registered before /:id) */
     r.get('/settings', requirePerm('enrollment.settings'), (_req, res) => {
       res.json({ settings: getSettings(), defaults: DEFAULT_SETTINGS, packDocuments: packDocuments().map(fileInfo), checks: db.prepare('SELECT * FROM enrollment_checks ORDER BY active DESC, sort, id').all()
-        .map((c) => ({ id: c.id, label: c.label, description: c.description, active: !!c.active })) });
+        .map((c) => ({ ...checkShape(c), active: !!c.active })) });
     });
 
     r.put('/settings', requirePerm('enrollment.settings'), (req, res) => {
@@ -726,7 +738,8 @@ export default {
       const lbl = str(req.body?.label, { field: 'Check', max: 200, required: true });
       const desc = str(req.body?.description, { field: 'Description', max: 500 });
       const sort = (db.prepare('SELECT MAX(sort) AS m FROM enrollment_checks').get().m || 0) + 1;
-      const { lastInsertRowid } = db.prepare('INSERT INTO enrollment_checks (label, description, sort, active, created_at) VALUES (?, ?, ?, 1, ?)').run(lbl, desc, sort, now());
+      const docs = docList(str(req.body?.documents, { field: 'Documents', max: 500 })).join(', ') || null;
+      const { lastInsertRowid } = db.prepare('INSERT INTO enrollment_checks (label, description, sort, active, created_at, documents) VALUES (?, ?, ?, 1, ?, ?)').run(lbl, desc, sort, now(), docs);
       audit(req, 'enrollment.check_add', { targetType: 'enrollment_check', targetId: Number(lastInsertRowid), targetLabel: lbl });
       res.status(201).json({ ok: true });
     });
@@ -739,8 +752,9 @@ export default {
         label: b.label !== undefined ? str(b.label, { field: 'Check', max: 200, required: true }) : c.label,
         description: b.description !== undefined ? str(b.description, { field: 'Description', max: 500 }) : c.description,
         active: b.active !== undefined ? (b.active ? 1 : 0) : c.active,
+        documents: b.documents !== undefined ? (docList(str(b.documents, { field: 'Documents', max: 500 })).join(', ') || null) : c.documents,
       };
-      db.prepare('UPDATE enrollment_checks SET label = ?, description = ?, active = ? WHERE id = ?').run(next.label, next.description, next.active, c.id);
+      db.prepare('UPDATE enrollment_checks SET label = ?, description = ?, active = ?, documents = ? WHERE id = ?').run(next.label, next.description, next.active, next.documents, c.id);
       const changes = {};
       for (const k of Object.keys(next)) if ((c[k] ?? null) !== (next[k] ?? null)) changes[k] = { from: c[k], to: next[k] };
       if (Object.keys(changes).length) audit(req, 'enrollment.check_update', { targetType: 'enrollment_check', targetId: c.id, targetLabel: next.label, details: { changes } });
@@ -777,7 +791,7 @@ export default {
     /* applications */
     r.get('/:id', (req, res) => {
       const a = load(req);
-      res.json({ visaStatuses: VISA_STATUSES, application: shape(a, { full: true }), packDocuments: packDocuments().map(fileInfo), checks: activeChecks().map((c) => ({ id: c.id, label: c.label, description: c.description })), statuses: STATUSES });
+      res.json({ visaStatuses: VISA_STATUSES, application: shape(a, { full: true }), packDocuments: packDocuments().map(fileInfo), checks: activeChecks().map(checkShape), statuses: STATUSES });
     });
 
     r.get('/:id/history', (req, res) => {
