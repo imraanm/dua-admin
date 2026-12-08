@@ -143,11 +143,14 @@ function getSettings() {
 }
 const saveSettings = (s) => db.prepare("INSERT INTO enrollment_settings (key, value) VALUES ('settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(s));
 
+// The verification checks Imraan gave (8 Dec 2026). Administrators can change them under Settings.
 const SAMPLE_CHECKS = [
-  ['Applicant details are complete', 'Name, contact details and date of birth are filled in.'],
-  ['Required documents are attached', 'All documents the application asks for are included and readable.'],
-  ['Applicant meets the entry requirements', 'Age, previous studies and other requirements are met.'],
+  ['Name and surname match the documents', 'The name and surname on the form match those on the uploaded ID or passport copy and the other documents.'],
+  ['ID or passport number matches', 'The ID number or passport number on the form matches the uploaded ID or passport copy.'],
+  ['Previous academic records verified', 'The previous institute’s report cards or academic records are uploaded and in order.'],
+  ['Letter of recommendation verified', 'The letter of recommendation is uploaded and in order.'],
 ];
+const PLACEHOLDER_CHECKS = ['Applicant details are complete', 'Required documents are attached', 'Applicant meets the entry requirements'];
 const activeChecks = () => db.prepare('SELECT * FROM enrollment_checks WHERE active = 1 ORDER BY sort, id').all();
 
 /* ---------- shaping ---------- */
@@ -588,6 +591,17 @@ export default {
   },
 
   upgrades: [
+    {
+      // The placeholder checks of the first version give way to the real ones, unless an administrator changed them
+      id: 'enrollment-real-checks',
+      run() {
+        const rows = db.prepare('SELECT label FROM enrollment_checks').all().map((r) => r.label);
+        if (rows.length !== PLACEHOLDER_CHECKS.length || !rows.every((l) => PLACEHOLDER_CHECKS.includes(l))) return;
+        db.prepare('UPDATE enrollment_checks SET active = 0').run();
+        const ins = db.prepare('INSERT INTO enrollment_checks (label, description, sort, active, created_at) VALUES (?, ?, ?, 1, ?)');
+        SAMPLE_CHECKS.forEach(([l, d], i) => ins.run(l, d, 10 + i, now()));
+      },
+    },
     {
       // The first version's Enrollment Administrator / Officer roles give way to the workflow roles
       id: 'enrollment-workflow-roles',
