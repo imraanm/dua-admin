@@ -1,0 +1,583 @@
+/**
+ * Enrollment Applications.
+ *   #/app/enrollment              list (status tabs, search)
+ *   #/app/enrollment/<id>         one application: details, verification, approval, letter, emails, history
+ *   #/app/enrollment/settings     checks, applicant emails, reminders, number prefix
+ */
+import { html, mount, on, $, $$ } from '../lib/html.js';
+import { api } from '../lib/api.js';
+import { icon } from '../lib/icons.js';
+import { pageHeader, statusBadge, badge, fmtDate, fmtDateTime, relTime, emptyState, confirmDialog, toast, expandNew, errorBox } from '../lib/ui.js';
+
+const TONE = { awaiting_processing: 'amber', awaiting_approval: 'blue', awaiting_letter: 'violet', pack_sent: 'blue', arrived: 'green', rejected: 'red', failed_validation: 'red' };
+const FIELD = { applicantName: 'Applicant', email: 'Email', phone: 'Phone', receivedOn: 'Received on', notes: 'Notes' };
+const EMAIL_STATUS = { sent: ['Sent', 'green'], saved: ['Saved, not sent (email not set up)', 'amber'], failed: ['Failed', 'red'], no_address: ['Not sent: no email address', 'amber'] };
+const EMAIL_KIND = { failed_validation: 'Failed verification', rejected: 'Rejected', pack: 'Application pack', visa_followup: 'Visa follow-up', arrival: 'Arrival date and visa' };
+const fileLink = (f) => html`<a href="/api/apps/enrollment/files/${f.id}" class="text-brand-700 hover:underline">${f.name}</a> <span class="text-xs text-slate-400">${Math.max(1, Math.round(f.size / 1024))} KB</span>`;
+
+const localToday = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const status = (a) => statusBadge(a.statusLabel, TONE[a.status]);
+const waitedHours = (since) => (Date.now() - Date.parse(since)) / 36e5;
+
+/** Which list a person sees first: their own work. */
+function defaultStatus(ctx) {
+  if (ctx.can('enrollment.validate')) return 'awaiting_processing';
+  if (ctx.can('enrollment.decide')) return 'awaiting_approval';
+  if (ctx.can('enrollment.letters')) return 'awaiting_letter';
+  return '';
+}
+
+/* ---------- list ---------- */
+
+async function listView(el, ctx) {
+  const st = ctx.query.status ?? defaultStatus(ctx);
+  const q = ctx.query.q || '';
+  const params = new URLSearchParams({ ...(st && { status: st }), ...(q && { q }) });
+  const { applications, statuses, counts, reminderAfterHours, mail } = await api.get(`/apps/enrollment${params.size ? `?${params}` : ''}`);
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const canCreate = ctx.can('enrollment.create');
+  const go = (next) => {
+    const s = next.status ?? st;
+    const qq = next.q ?? q;
+    const p = new URLSearchParams({ status: s, ...(qq && { q: qq }) });
+    ctx.navigate(`/app/enrollment?${p}`, { replace: true });
+  };
+
+  mount(el, html`
+    ${pageHeader('Enrollment Applications', 'Applications sent to the institution.', html`
+      ${ctx.can('enrollment.settings') ? html`<a href="#/app/enrollment/settings" class="btn btn-secondary">${icon('admin', 'size-4')} Settings</a>` : ''}
+      ${mail ? html`<a href="#/app/enrollment/inbox" class="btn btn-secondary">${icon('mail', 'size-4')} Applications mailbox</a>` : ''}
+      ${canCreate ? html`<button data-action="new" class="btn btn-primary">${icon('plus', 'size-4')} Log application</button>` : ''}`)}
+    ${mail?.attention ? html`<a href="#/app/enrollment/inbox" class="mb-4 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 hover:bg-amber-100">${icon('mail', 'size-4')} ${mail.attention} application email${mail.attention === 1 ? '' : 's'} could not be read automatically and need${mail.attention === 1 ? 's' : ''} your attention.</a>` : ''}
+    <div class="mb-4 flex flex-col gap-3 xl:flex-row xl:items-center">
+      <div class="flex flex-wrap gap-1.5">
+        ${[...statuses.map((s) => ({ ...s, n: counts[s.key] ?? 0 })), { key: '', label: 'All', n: total }].map((s) => html`
+          <button type="button" data-status="${s.key}" class="btn btn-sm ${s.key === st ? 'btn-primary' : 'btn-secondary'}" aria-pressed="${s.key === st}">${s.label} <span class="opacity-70">${s.n}</span></button>`)}
+      </div>
+      <form id="e-search" class="relative xl:ml-auto xl:w-72">
+        <span class="pointer-events-none absolute inset-y-0 left-3 flex items-center text-slate-400">${icon('search', 'size-4')}</span>
+        <input name="q" type="search" class="input pl-9" placeholder="Search name, email or number" value="${q}">
+      </form>
+    </div>
+    <div id="new-slot"></div>
+    <div class="card overflow-x-auto">
+      ${applications.length ? html`
+        <table class="table-base">
+          <thead class="bg-slate-50/80"><tr><th>Applicant</th><th class="hidden sm:table-cell">Number</th><th>Status</th><th class="hidden md:table-cell">Received</th></tr></thead>
+          <tbody class="divide-y divide-slate-200">
+            ${applications.map((a) => {
+              const late = a.waitingSince && waitedHours(a.waitingSince) >= reminderAfterHours;
+              return html`
+              <tr data-open="${a.id}" class="cursor-pointer hover:bg-slate-50">
+                <td><div class="font-medium text-slate-900">${a.applicantName}</div><div class="text-xs text-slate-500">${a.email || a.phone || ''}</div>
+                  ${a.returnedReason ? html`<div class="mt-1 text-xs text-rose-700">${icon('alert', 'size-3.5 inline -mt-0.5')} Sent back: ${a.returnedReason}</div>` : ''}</td>
+                <td class="hidden sm:table-cell"><span class="font-mono text-xs ${a.applicationNumber ? 'text-slate-800' : 'text-slate-400'}">${a.applicationNumber || a.reference}</span></td>
+                <td>${status(a)}${late ? html`<div class="mt-1 text-xs text-rose-600">Waiting ${relTime(a.waitingSince).replace(' ago', '')}</div>` : ''}</td>
+                <td class="hidden md:table-cell text-sm text-slate-600">${fmtDate(a.receivedOn)}</td>
+              </tr>`;
+            })}
+          </tbody>
+        </table>` : emptyState('enrollment', q ? 'No matching applications' : 'Nothing here', q ? '' : 'No applications have this status.')}
+    </div>`);
+
+  on(el, 'click', '[data-open]', (_e, tr) => ctx.navigate(`/app/enrollment/${tr.dataset.open}`));
+  on(el, 'click', '[data-status]', (_e, b) => go({ status: b.dataset.status }));
+  $('#e-search', el).addEventListener('submit', (e) => { e.preventDefault(); go({ q: e.target.q.value.trim() }); });
+  on(el, 'click', '[data-action=new]', async () => {
+    const created = await expandNew($('#new-slot', el), {
+      title: 'Log an application',
+      body: detailsForm({}),
+      submitLabel: 'Log application',
+      onSubmit: (v) => api.post('/apps/enrollment', v),
+    });
+    if (created?.application) { toast('Application logged.'); ctx.navigate(`/app/enrollment/${created.application.id}`); }
+  });
+}
+
+const detailsForm = (a, disabled = false) => html`
+  <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+    <label class="block sm:col-span-2"><span class="label">Applicant name <span class="req">*</span></span><input name="applicantName" class="input" value="${a.applicantName || ''}" required maxlength="150" ${a.id ? '' : 'autofocus'} ${disabled ? 'disabled' : ''}></label>
+    <label class="block"><span class="label">Email <span class="opt">(needed to email the applicant)</span></span><input name="email" type="email" class="input" value="${a.email || ''}" maxlength="254" ${disabled ? 'disabled' : ''}></label>
+    <label class="block"><span class="label">Phone <span class="opt">(optional)</span></span><input name="phone" class="input" value="${a.phone || ''}" maxlength="40" ${disabled ? 'disabled' : ''}></label>
+    <label class="block"><span class="label">Received on <span class="req">*</span></span><input name="receivedOn" type="date" class="input" value="${a.receivedOn || new Date().toLocaleDateString('en-CA')}" required ${disabled ? 'disabled' : ''}></label>
+    <label class="block sm:col-span-2"><span class="label">Notes <span class="opt">(optional)</span></span><textarea name="notes" class="input" rows="3" maxlength="5000" ${disabled ? 'disabled' : ''}>${a.notes || ''}</textarea></label>
+  </div>`;
+
+/* ---------- one application ---------- */
+
+const section = (title, body, extra = '') => html`
+  <section class="card p-5 ${extra}">
+    <h2 class="mb-4 text-base font-semibold text-slate-900">${title}</h2>
+    ${body}
+  </section>`;
+
+const by = (x) => html`<span class="font-medium text-slate-800">${x.by?.name || 'Someone'}</span> · <time title="${fmtDateTime(x.at)}">${fmtDateTime(x.at)}</time>`;
+
+function historyHtml(entries) {
+  if (!entries.length) return html`<p class="text-sm text-slate-500">Nothing has been logged yet.</p>`;
+  const TEXT = {
+    'enrollment.create': 'logged the application', 'enrollment.update': 'edited the details',
+    'enrollment.verified': 'verified the application and sent it for approval', 'enrollment.verification_failed': 'marked the application as failing verification',
+    'enrollment.approved': 'approved the application', 'enrollment.rejected': 'rejected the application',
+    'enrollment.pack_sent': 'sent the application pack', 'enrollment.visa': 'updated the visa status', 'enrollment.letter_upload': 'uploaded the ATII letter', 'enrollment.returned': 'declined the application and sent it back to the coordinators',
+    'enrollment.visa_document': 'added the visa document', 'enrollment.arrived': 'marked the student as arrived', 'enrollment.applicant_stopped': 'asked to stop the follow-up emails',
+  };
+  const val = (k, v) => (v == null || v === '' ? html`<span class="text-slate-400">none</span>` : k === 'receivedOn' ? fmtDate(v) : v);
+  return html`<ol class="space-y-3">${entries.map((e) => {
+    const d = e.details || {};
+    return html`
+    <li class="flex gap-3">
+      <span class="mt-0.5 grid size-7 shrink-0 place-items-center rounded-full ${/rejected|failed|returned/.test(e.action) ? 'bg-rose-50 text-rose-600' : /verified|approved|letter/.test(e.action) ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-100 text-slate-500'}">${icon(e.action === 'enrollment.create' ? 'plus' : e.action === 'enrollment.update' ? 'pencil' : 'check', 'size-3.5')}</span>
+      <div class="min-w-0 flex-1 text-sm text-slate-700">
+        <p><span class="font-medium text-slate-900">${e.actor}</span> ${TEXT[e.action] || e.action}
+          <time class="ml-1 text-xs whitespace-nowrap text-slate-400" title="${fmtDateTime(e.at)}">${relTime(e.at)}</time></p>
+        ${d.changes ? html`<ul class="mt-1 space-y-0.5 text-xs text-slate-600">${Object.entries(d.changes).map(([k, c]) => html`
+          <li><span class="text-slate-500">${FIELD[k] || k}:</span> ${val(k, c.from)} <span class="text-slate-400">→</span> <span class="font-medium text-slate-800">${val(k, c.to)}</span></li>`)}</ul>` : ''}
+        ${d.applicationNumber && e.action === 'enrollment.verified' ? html`<p class="mt-0.5 text-xs text-slate-500">Application number ${d.applicationNumber}</p>` : ''}
+        ${d.failed?.length ? html`<p class="mt-0.5 text-xs text-slate-500">Not fine: ${d.failed.join(', ')}</p>` : ''}
+        ${d.note || d.comment || d.reason ? html`<blockquote class="mt-1 border-l-2 border-slate-200 pl-3 text-xs whitespace-pre-line text-slate-600">${d.note || d.comment || d.reason}</blockquote>` : ''}
+        ${d.reference && e.action === 'enrollment.pack_sent' ? html`<p class="mt-0.5 text-xs text-slate-500">ATII reference ${d.reference} · ${(d.documents || []).join(', ')}</p>` : ''}
+        ${e.action === 'enrollment.visa' ? html`<p class="mt-0.5 text-xs text-slate-500">${d.status || 'No status'}${d.arrivalDate ? ` · arriving ${fmtDate(d.arrivalDate)}` : ''}${d.followUps ? ` · follow-up emails ${d.followUps}` : ''}</p>` : ''}
+        ${e.action === 'enrollment.arrived' && d.date ? html`<p class="mt-0.5 text-xs text-slate-500">Arrived ${fmtDate(d.date)}</p>` : ''}
+        ${d.file ? html`<p class="mt-0.5 text-xs text-slate-500">${d.file}</p>` : ''}
+      </div>
+    </li>`;
+  })}</ol>`;
+}
+
+async function detailView(el, ctx, id) {
+  const { application: a, checks, packDocuments, visaStatuses } = await api.get(`/apps/enrollment/${id}`);
+  ctx.setTitle(`${a.applicationNumber || a.reference} · ${a.applicantName}`);
+  const reload = () => detailView(el, ctx, id);
+  const canEdit = ctx.can('enrollment.edit') && a.status === 'awaiting_processing';
+  const canVerify = ctx.can('enrollment.validate') && a.status === 'awaiting_processing';
+  const canDecide = ctx.can('enrollment.decide') && a.status === 'awaiting_approval';
+  const canLetter = ctx.can('enrollment.letters') && a.status === 'awaiting_letter';
+
+  const v = a.verification;
+  const verificationBody = canVerify ? html`
+    <form id="verify-form" class="space-y-4" novalidate>
+      <p class="text-sm text-slate-600">Check each point and mark whether it is fine. If any point is not fine, the application fails verification and the applicant is emailed to re-apply.</p>
+      <ul class="divide-y divide-slate-200 rounded-lg border border-slate-200">
+        ${checks.map((c) => html`
+          <li class="flex flex-col gap-2 p-3 sm:flex-row sm:items-center">
+            <div class="min-w-0 flex-1"><div class="text-sm font-medium text-slate-900">${c.label}</div>${c.description ? html`<div class="text-xs text-slate-500">${c.description}</div>` : ''}</div>
+            <div class="flex gap-2" role="radiogroup" aria-label="${c.label}">
+              <label class="btn btn-secondary btn-sm cursor-pointer has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-50 has-[:checked]:text-emerald-800"><input type="radio" class="sr-only" name="c${c.id}" value="yes"> ${icon('check', 'size-3.5')} Fine</label>
+              <label class="btn btn-secondary btn-sm cursor-pointer has-[:checked]:border-rose-400 has-[:checked]:bg-rose-50 has-[:checked]:text-rose-800"><input type="radio" class="sr-only" name="c${c.id}" value="no"> ${icon('x', 'size-3.5')} Not fine</label>
+            </div>
+          </li>`)}
+      </ul>
+      <label class="block"><span class="label">Note <span class="opt">(required if anything is not fine; included in the email to the applicant)</span></span><textarea name="note" class="input" rows="3" maxlength="2000"></textarea></label>
+      <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
+      <div class="flex justify-end"><button type="submit" class="btn btn-primary">Submit verification</button></div>
+    </form>` : v ? html`
+      <p class="mb-3 text-sm text-slate-600">${v.passed ? statusBadge('Passed', 'green') : statusBadge('Failed', 'red')} <span class="ml-2">${by(v)}</span></p>
+      <ul class="space-y-1.5 text-sm">${v.checks.map((c) => html`<li class="flex items-center gap-2"><span class="${c.ok ? 'text-emerald-600' : 'text-rose-600'}">${icon(c.ok ? 'check' : 'x', 'size-4')}</span>${c.label}</li>`)}</ul>
+      ${v.note ? html`<blockquote class="mt-3 border-l-2 border-slate-200 pl-3 text-sm whitespace-pre-line text-slate-600">${v.note}</blockquote>` : ''}`
+    : html`<p class="text-sm text-slate-500">Not verified yet. An Application Coordinator verifies it.</p>`;
+
+  const d = a.decision;
+  const decisionBody = canDecide ? html`
+    <form id="decide-form" class="space-y-4" novalidate>
+      <label class="block"><span class="label">Comment <span class="opt">(optional when approving; required when rejecting; a rejection reason is included in the email to the applicant)</span></span><textarea name="comment" class="input" rows="3" maxlength="2000"></textarea></label>
+      <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
+      <div class="flex justify-end gap-2">
+        <button type="button" data-decide="reject" class="btn btn-secondary text-rose-700">${icon('x', 'size-4')} Reject</button>
+        <button type="button" data-decide="approve" class="btn btn-primary">${icon('check', 'size-4')} Approve</button>
+      </div>
+    </form>` : d ? html`
+      <p class="text-sm text-slate-600">${d.decision === 'approved' ? statusBadge('Approved', 'green') : statusBadge('Rejected', 'red')} <span class="ml-2">${by(d)}</span></p>
+      ${d.comment ? html`<blockquote class="mt-3 border-l-2 border-slate-200 pl-3 text-sm whitespace-pre-line text-slate-600">${d.comment}</blockquote>` : ''}`
+    : html`<p class="text-sm text-slate-500">${a.status === 'failed_validation' ? 'Not sent for approval: it failed verification.' : 'Waiting for verification first.'}</p>`;
+
+  const letterBody = canLetter ? html`
+    <form id="letter-form" class="space-y-4" novalidate>
+      <p class="text-sm text-slate-600">Enter the ATII reference number and upload the ATII letter, then send the application pack. It is emailed to ${a.email || html`<span class="text-rose-700">(no email address)</span>`} with these attachments:</p>
+      <ul class="space-y-1 text-sm">
+        ${packDocuments.map((f) => html`<li class="flex items-center gap-2">${icon('paperclip', 'size-4 text-slate-400')}${fileLink(f)}</li>`)}
+        <li class="flex items-center gap-2">${icon('paperclip', 'size-4 text-slate-400')}${a.letterFile ? html`${fileLink(a.letterFile)} <span class="text-xs text-slate-500">(ATII letter)</span>` : html`<span class="text-slate-500">The ATII letter (not uploaded yet)</span>`}</li>
+      </ul>
+      ${!packDocuments.length ? html`<p class="text-xs text-amber-700">No standard pack documents are set up yet (Enrollment → Settings).</p>` : ''}
+      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <label class="block"><span class="label">ATII reference number <span class="req">*</span></span><input name="reference" class="input" maxlength="100"></label>
+        <div><span class="label">ATII letter <span class="req">*</span></span>
+          <label class="btn btn-secondary cursor-pointer">${icon('upload', 'size-4')} ${a.letterFile ? 'Replace letter' : 'Upload letter'}<input type="file" id="letter-file" class="sr-only"></label></div>
+      </div>
+      <div class="flex justify-end"><button type="button" data-letter="send_pack" class="btn btn-primary">${icon('mail', 'size-4')} Send application pack</button></div>
+      <div class="border-t border-slate-200 pt-4">
+        <label class="block"><span class="label">Or decline: reason <span class="opt">(required; the application goes back to the Application Coordinators)</span></span><textarea name="reason" class="input" rows="3" maxlength="2000"></textarea></label>
+        <div class="mt-3 flex justify-end"><button type="button" data-letter="decline" class="btn btn-secondary text-rose-700">${icon('x', 'size-4')} Decline and send back</button></div>
+      </div>
+      <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
+    </form>` : a.letter ? html`
+      <p class="text-sm text-slate-600">${statusBadge('Application pack sent', 'green')} <span class="ml-2">${by(a.letter)}</span></p>
+      <p class="mt-2 text-sm"><span class="text-slate-500">ATII reference number:</span> <span class="font-mono font-medium">${a.letter.reference}</span></p>
+      ${a.letterFile ? html`<p class="mt-1 text-sm"><span class="text-slate-500">ATII letter:</span> ${fileLink(a.letterFile)}</p>` : ''}`
+    : html`<p class="text-sm text-slate-500">Approved applications go to the ATII Letter Generator, who sends the application pack.</p>`;
+
+  const vi = a.visa;
+  const canVisa = ctx.can('enrollment.visa');
+  const visaLabel = (k) => visaStatuses.find((v) => v.key === k)?.label || 'Not known yet';
+  const optedOut = vi?.stoppedByApplicant;
+  const visaSummary = vi ? html`
+    <dl class="mt-3 grid grid-cols-1 gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
+      <div><dt class="text-slate-500">Visa status</dt><dd class="font-medium text-slate-900">${visaLabel(vi.status)}</dd></div>
+      <div><dt class="text-slate-500">Expected arrival</dt><dd class="font-medium text-slate-900">${vi.arrivalDate ? fmtDate(vi.arrivalDate) : 'Not known yet'}</dd></div>
+      <div class="sm:col-span-2"><dt class="text-slate-500">Visa document</dt><dd>${a.visaDocument ? fileLink(a.visaDocument) : html`<span class="text-slate-500">Not received yet</span>`}</dd></div>
+    </dl>
+    ${vi.note ? html`<p class="mt-2 text-sm whitespace-pre-line text-slate-600">${vi.note}</p>` : ''}` : '';
+  const visaBody = !vi ? '' : a.arrived ? html`
+    <p class="text-sm">${statusBadge('Arrived', 'green')} <span class="ml-2 text-slate-600">on ${fmtDate(a.arrived.at)}, marked by ${a.arrived.by?.name || 'someone'}</span></p>
+    ${visaSummary}` : html`
+    <p class="text-sm text-slate-600">Every ${vi.every} days the applicant is emailed a private link to tell us about their visa. Once the visa is granted, the link asks for the arrival date and a copy of the visa. The emails stop when both are in, when the visa is refused, or when the applicant or staff stop them.</p>
+    <p class="mt-2 text-sm">${vi.stoppedAt ? statusBadge('Follow-ups stopped', 'gray') : statusBadge('Follow-ups on', 'blue')}
+      <span class="ml-2 text-slate-600">${vi.followUps} sent${vi.lastFollowUpAt ? `, last ${fmtDate(vi.lastFollowUpAt)}` : ''}${vi.nextFollowUpAt && !vi.stoppedAt ? ` · next ${fmtDate(vi.nextFollowUpAt)}` : ''}</span></p>
+    ${optedOut ? html`<div class="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">The applicant asked to stop these emails on ${fmtDate(optedOut.at)}.${optedOut.reason ? html`<span class="mt-1 block whitespace-pre-line">“${optedOut.reason}”</span>` : ''}</div>` : ''}
+    ${visaSummary}
+    ${canVisa ? html`
+      <form id="visa-form" class="mt-4 space-y-3 border-t border-slate-100 pt-4" novalidate>
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label class="block"><span class="label">Visa status</span><select name="status" class="input"><option value="">Not known yet</option>${visaStatuses.map((v) => html`<option value="${v.key}" ${v.key === vi.status ? 'selected' : ''}>${v.label}</option>`)}</select></label>
+          <label class="block"><span class="label">Expected arrival date <span class="opt">(once granted)</span></span><input name="arrivalDate" type="date" class="input" value="${vi.arrivalDate || ''}"></label>
+          <label class="block sm:col-span-2"><span class="label">Note <span class="opt">(optional, e.g. what the applicant replied)</span></span><textarea name="note" class="input" rows="2" maxlength="2000">${vi.note || ''}</textarea></label>
+        </div>
+        <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
+        <div class="flex flex-wrap justify-end gap-2">
+          ${vi.status === 'granted' ? html`<label class="btn btn-secondary cursor-pointer">${icon('upload', 'size-4')} ${a.visaDocument ? 'Replace visa document' : 'Add visa document'}<input type="file" id="visa-file" class="sr-only"></label>` : ''}
+          ${optedOut ? '' : vi.stoppedAt ? html`<button type="button" data-visa-follow="on" class="btn btn-secondary">Restart follow-ups</button>` : html`<button type="button" data-visa-follow="off" class="btn btn-secondary">Stop follow-ups</button>`}
+          <button type="submit" class="btn btn-primary">Save</button>
+        </div>
+      </form>
+      <form id="arrived-form" class="mt-4 flex flex-wrap items-end gap-2 border-t border-slate-100 pt-4" novalidate>
+        <label class="block"><span class="label">Arrived on</span><input name="date" type="date" class="input" value="${localToday()}"></label>
+        <button type="submit" class="btn btn-primary">${icon('check', 'size-4')} Mark as arrived</button>
+        <div data-error class="hidden w-full rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
+      </form>` : ''}`;
+
+  mount(el, html`
+    <a href="#/app/enrollment" class="mb-4 inline-flex items-center gap-1 text-sm text-slate-500 hover:text-slate-800">${icon('chevronLeft', 'size-4')} Applications</a>
+    <div class="mb-6 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+      <div class="min-w-0">
+        <h1 class="text-2xl font-semibold tracking-tight text-slate-900">${a.applicantName}</h1>
+        <p class="mt-1 flex flex-wrap items-center gap-2 text-sm text-slate-500">${status(a)}
+          ${a.applicationNumber ? html`<span>Application <span class="font-mono text-slate-800">${a.applicationNumber}</span></span>` : ''}
+          <span class="font-mono text-xs">${a.reference}</span> <span>Received ${fmtDate(a.receivedOn)}</span></p>
+      </div>
+      ${ctx.can('enrollment.delete') ? html`<button data-action="delete" class="btn btn-secondary hover:text-rose-600">${icon('trash', 'size-4')} Delete</button>` : ''}
+    </div>
+    ${a.returned && a.status === 'awaiting_processing' ? html`
+      <div class="mb-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+        ${icon('alert', 'size-4 inline -mt-0.5')} Sent back by the letter generator (${a.returned.by?.name || 'someone'}, ${fmtDateTime(a.returned.at)}). Please verify it again.
+        <blockquote class="mt-1 border-l-2 border-rose-200 pl-3 whitespace-pre-line">${a.returned.reason}</blockquote>
+      </div>` : ''}
+    <div class="grid grid-cols-1 gap-4 lg:grid-cols-3">
+      <div class="space-y-4 lg:col-span-2">
+        ${section('Application details', canEdit ? html`
+          <form id="details-form" class="space-y-4" novalidate>${detailsForm(a)}
+            <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
+            <div class="flex justify-end"><button class="btn btn-secondary" type="submit">Save details</button></div>
+          </form>` : html`
+          <dl class="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">
+            <div><dt class="text-slate-500">Email</dt><dd>${a.email || '—'}</dd></div>
+            <div><dt class="text-slate-500">Phone</dt><dd>${a.phone || '—'}</dd></div>
+            <div><dt class="text-slate-500">Received on</dt><dd>${fmtDate(a.receivedOn)}</dd></div>
+            <div><dt class="text-slate-500">Logged by</dt><dd>${a.createdBy?.name || 'System'}</dd></div>
+            ${a.notes ? html`<div class="sm:col-span-2"><dt class="text-slate-500">Notes</dt><dd class="whitespace-pre-line">${a.notes}</dd></div>` : ''}
+          </dl>`)}
+        ${a.source === 'email' || a.formFields || a.applicationFiles.length ? section('From the application email', html`
+          ${a.mail ? html`<p class="text-sm text-slate-500">Received ${fmtDateTime(a.mail.received_at)}${a.mail.from_addr ? ` from ${a.mail.from_addr}` : ''}${a.mail.subject ? html` · <span class="text-slate-700">${a.mail.subject}</span>` : ''}</p>` : ''}
+          ${a.formFields && Object.keys(a.formFields).length ? html`<dl class="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${Object.entries(a.formFields).map(([k, v]) => html`
+            <div class="${String(v).length > 60 ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${k}</dt><dd class="whitespace-pre-line text-slate-900">${v}</dd></div>`)}</dl>` : ''}
+          ${a.applicationFiles.length ? html`<div class="mt-4"><p class="text-sm text-slate-500">Attachments</p><ul class="mt-1 space-y-1 text-sm">${a.applicationFiles.map((f) => html`<li>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</li>`)}</ul></div>` : ''}`) : ''}
+        ${section('1. Verification (Application Coordinator)', verificationBody, canVerify ? 'ring-2 ring-brand-200' : '')}
+        ${section('2. Approval (Approver)', decisionBody, canDecide ? 'ring-2 ring-brand-200' : '')}
+        ${a.status !== 'rejected' && a.status !== 'failed_validation' ? section('3. ATII letter and application pack (ATII Letter Generator)', letterBody, canLetter ? 'ring-2 ring-brand-200' : '') : ''}
+        ${vi ? section('4. Visa, arrival date and arrival', visaBody) : ''}
+      </div>
+      <div class="space-y-4">
+        ${section('Emails to the applicant', a.emails.length ? html`<ul class="space-y-3">${a.emails.map((m) => html`
+          <li class="text-sm">
+            <div class="flex flex-wrap items-center gap-2"><span class="font-medium">${EMAIL_KIND[m.kind] || m.kind}</span>${badge(...(EMAIL_STATUS[m.status] || [m.status, 'gray']))}</div>
+            <div class="text-xs text-slate-500">${fmtDateTime(m.at)}${m.to ? ` · to ${m.to}` : ''}</div>
+            ${m.error && m.status === 'failed' ? html`<div class="text-xs text-rose-700">${m.error}</div>` : ''}
+            ${m.attachments?.length ? html`<div class="text-xs text-slate-500">${icon('paperclip', 'size-3 inline -mt-0.5')} ${m.attachments.join(', ')}</div>` : ''}
+            <details class="mt-1 text-xs text-slate-600"><summary class="cursor-pointer">Show the email</summary><p class="mt-1 font-medium">${m.subject}</p><p class="mt-1 whitespace-pre-line">${m.body}</p></details>
+          </li>`)}</ul>` : html`<p class="text-sm text-slate-500">None sent.</p>`)}
+        ${section('History', html`<div data-history><p class="text-sm text-slate-500">Loading…</p></div>`)}
+      </div>
+    </div>`);
+
+  api.get(`/apps/enrollment/${id}/history`).then(({ entries }) => mount($('[data-history]', el), historyHtml(entries)))
+    .catch((err) => mount($('[data-history]', el), errorBox(err.message)));
+
+  const submitting = async (form, fn) => {
+    const err = $('[data-error]', form);
+    err.classList.add('hidden');
+    $$('button', form).forEach((b) => { b.disabled = true; });
+    try { await fn(); return true; } catch (e) { err.textContent = e.message; err.classList.remove('hidden'); return false; }
+    finally { $$('button', form).forEach((b) => { b.disabled = false; }); }
+  };
+
+  $('#details-form', el)?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const body = Object.fromEntries(['applicantName', 'email', 'phone', 'receivedOn', 'notes'].map((k) => [k, f[k].value]));
+    if (await submitting(f, () => api.patch(`/apps/enrollment/${id}`, body))) { toast('Details saved.'); reload(); }
+  });
+
+  $('#verify-form', el)?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const answers = Object.fromEntries(checks.map((c) => { const v = f[`c${c.id}`].value; return [c.id, v === 'yes' ? true : v === 'no' ? false : null]; }));
+    const failing = Object.values(answers).includes(false);
+    if (failing && !(await confirmDialog({ title: 'Fail verification?', message: 'The application will fail verification, and the applicant will be emailed and asked to re-apply.', confirmLabel: 'Fail verification' }))) return;
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/verify`, { checks: answers, note: f.note.value }))) {
+      toast(failing ? 'Verification failed; the applicant has been emailed.' : 'Verified and sent for approval.'); reload();
+    }
+  });
+
+  on(el, 'click', '[data-decide]', async (_e, b) => {
+    const f = $('#decide-form', el);
+    const reject = b.dataset.decide === 'reject';
+    if (reject && !f.comment.value.trim()) { const err = $('[data-error]', f); err.textContent = 'A reason is required when rejecting an application.'; err.classList.remove('hidden'); f.comment.focus(); return; }
+    if (reject && !(await confirmDialog({ title: 'Reject application?', message: 'The applicant will be emailed that the application has been declined.', confirmLabel: 'Reject' }))) return;
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/decision`, { decision: b.dataset.decide, comment: f.comment.value }))) {
+      toast(reject ? 'Rejected; the applicant has been emailed.' : 'Approved and sent to the letter generator.'); reload();
+    }
+  });
+
+  $('#visa-form', el)?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/visa`, { status: f.status.value || null, note: f.note.value, arrivalDate: f.arrivalDate.value || null }))) { toast('Visa status saved.'); reload(); }
+  });
+  on(el, 'click', '[data-visa-follow]', async (_e, b) => {
+    const f = $('#visa-form', el);
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/visa`, { followUps: b.dataset.visaFollow === 'on' }))) { toast(b.dataset.visaFollow === 'on' ? 'Follow-ups restarted.' : 'Follow-ups stopped.'); reload(); }
+  });
+
+  $('#visa-file', el)?.addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try { await api.upload(`/apps/enrollment/${id}/visa-document?name=${encodeURIComponent(file.name)}`, file); toast('Visa document added.'); reload(); }
+    catch (err) { toast(err.message, 'error'); }
+  });
+  $('#arrived-form', el)?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    if (!(await confirmDialog({ title: 'Mark as arrived?', message: 'The application will be closed as arrived and no more emails will go to the applicant.', confirmLabel: 'Mark as arrived' }))) return;
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/arrived`, { date: f.date.value || null }))) { toast('Marked as arrived.'); reload(); }
+  });
+
+  $('#letter-file', el)?.addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try { await api.upload(`/apps/enrollment/${id}/letter-file?name=${encodeURIComponent(file.name)}`, file); toast('ATII letter uploaded.'); reload(); }
+    catch (err) { toast(err.message, 'error'); }
+  });
+
+  on(el, 'click', '[data-letter]', async (_e, b) => {
+    const f = $('#letter-form', el);
+    const decline = b.dataset.letter === 'decline';
+    const err = $('[data-error]', f);
+    const fail = (msg, field) => { err.textContent = msg; err.classList.remove('hidden'); field?.focus(); };
+    if (decline && !f.reason.value.trim()) return fail('A reason is required when declining.', f.reason);
+    if (!decline && !f.reference.value.trim()) return fail('Enter the ATII reference number.', f.reference);
+    if (!decline && !a.letterFile) return fail('Upload the ATII letter first.');
+    if (!decline && !(await confirmDialog({ title: 'Send the application pack?', message: `The pack is emailed to ${a.email || 'the applicant'} now.`, confirmLabel: 'Send pack', danger: false }))) return;
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/letter`, decline ? { action: 'decline', reason: f.reason.value } : { action: 'send_pack', reference: f.reference.value }))) {
+      toast(decline ? 'Sent back to the Application Coordinators.' : 'Application pack sent.'); reload();
+    }
+  });
+
+  on(el, 'click', '[data-action=delete]', async () => {
+    if (!(await confirmDialog({ title: 'Delete application?', message: `${a.applicationNumber || a.reference} (${a.applicantName}) will be deleted. The audit log keeps a record of it.`, confirmLabel: 'Delete' }))) return;
+    try { await api.del(`/apps/enrollment/${id}`); toast('Application deleted.'); ctx.navigate('/app/enrollment'); } catch (err) { toast(err.message, 'error'); }
+  });
+}
+
+/* ---------- settings ---------- */
+
+async function settingsView(el, ctx) {
+  if (!ctx.can('enrollment.settings')) return mount(el, emptyState('lock', 'No access', 'Only administrators can change enrollment settings.'));
+  const { settings: s, checks, packDocuments } = await api.get('/apps/enrollment/settings');
+  ctx.setTitle('Enrollment settings');
+  const reload = () => settingsView(el, ctx);
+  const emailBlock = (k, title, help) => html`
+    <fieldset class="space-y-2">
+      <legend class="label">${title}</legend>
+      <p class="text-xs text-slate-500">${help}</p>
+      <input name="${k}.subject" class="input" value="${s.emails[k].subject}" maxlength="200">
+      <textarea name="${k}.body" class="input font-mono text-xs" rows="12" maxlength="10000">${s.emails[k].body}</textarea>
+    </fieldset>`;
+
+  mount(el, html`
+    <a href="#/app/enrollment" class="mb-4 inline-flex items-center gap-1 text-sm text-slate-500 hover:text-slate-800">${icon('chevronLeft', 'size-4')} Applications</a>
+    ${pageHeader('Enrollment settings', 'Verification checks, applicant emails, reminders and numbering.')}
+    <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      ${section('Verification checks', html`
+        <p class="mb-3 text-sm text-slate-600">The points an Application Coordinator marks as fine or not fine. Switched-off checks are no longer asked.</p>
+        <ul class="divide-y divide-slate-200 rounded-lg border border-slate-200">
+          ${checks.map((c) => html`
+            <li class="flex items-start gap-3 p-3 ${c.active ? '' : 'opacity-60'}">
+              <div class="min-w-0 flex-1"><div class="text-sm font-medium">${c.label}</div>${c.description ? html`<div class="text-xs text-slate-500">${c.description}</div>` : ''}</div>
+              <button type="button" data-check-edit="${c.id}" class="btn btn-ghost p-1.5" aria-label="Edit">${icon('pencil', 'size-4')}</button>
+              <button type="button" data-check-toggle="${c.id}" class="btn btn-secondary btn-sm">${c.active ? 'Switch off' : 'Switch on'}</button>
+            </li>`)}
+        </ul>
+        <form id="check-add" class="mt-3 flex flex-col gap-2 sm:flex-row">
+          <input name="label" class="input" placeholder="New check, e.g. ID document attached" maxlength="200">
+          <button class="btn btn-secondary shrink-0">${icon('plus', 'size-4')} Add check</button>
+        </form>`)}
+      ${section('Application pack documents', html`
+        <p class="mb-3 text-sm text-slate-600">Standard documents attached to every application pack, together with the applicant’s ATII letter.</p>
+        ${packDocuments.length ? html`<ul class="divide-y divide-slate-200 rounded-lg border border-slate-200">${packDocuments.map((f) => html`
+          <li class="flex items-center gap-3 p-3 text-sm"><span class="min-w-0 flex-1 truncate">${fileLink(f)}</span>
+            <button type="button" data-pack-remove="${f.id}" class="btn btn-ghost p-1.5 hover:text-rose-600" aria-label="Remove">${icon('trash', 'size-4')}</button></li>`)}</ul>`
+          : html`<p class="text-sm text-slate-500">None yet.</p>`}
+        <label class="btn btn-secondary mt-3 cursor-pointer">${icon('upload', 'size-4')} Add document<input type="file" id="pack-file" class="sr-only"></label>`)}
+      <form id="settings-form" class="space-y-4 lg:row-span-2">
+        ${section('Reminders and numbering', html`
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <label class="block"><span class="label">Remind coordinators after (hours)</span><input name="reminderAfterHours" type="number" min="1" class="input" value="${s.reminderAfterHours}"></label>
+            <label class="block"><span class="label">Then remind again every (hours)</span><input name="reminderRepeatHours" type="number" min="1" class="input" value="${s.reminderRepeatHours}"></label>
+            <label class="block"><span class="label">Visa follow-up email every (days)</span><input name="visaFollowUpDays" type="number" min="1" class="input" value="${s.visaFollowUpDays}"></label>
+            <label class="block"><span class="label">Application number prefix</span><input name="numberPrefix" class="input" value="${s.numberPrefix}" maxlength="12"><span class="mt-1 block text-xs text-slate-500">Numbers look like ${s.numberPrefix}-${new Date().getFullYear()}-0001 (stand-in format).</span></label>
+            <label class="block"><span class="label">Institution name in emails</span><input name="institutionName" class="input" value="${s.institutionName}" maxlength="150" placeholder="${ctx.me ? 'DUA Admin' : ''}"></label>
+          </div>`)}
+        ${section('Emails to applicants', html`
+          <div class="space-y-6">
+            ${emailBlock('failed_validation', 'When an application fails verification', 'Placeholders: {{applicantName}}, {{reference}}, {{failedChecks}}, {{reason}} (the coordinator’s note), {{institution}}.')}
+            ${emailBlock('pack', 'The application pack', 'Placeholders: {{applicantName}}, {{applicationNumber}}, {{letterReference}} (ATII reference number), {{institution}}. The pack documents and the ATII letter are attached.')}
+            ${emailBlock('visa_followup', 'Visa follow-up (repeats until the applicant answers in full, opts out, or the visa is refused)', 'Placeholders: {{applicantName}}, {{applicationNumber}}, {{packSentOn}}, {{letterReference}}, {{updateLink}} (the applicant’s private link to answer and opt out), {{institution}}.')}
+            ${emailBlock('arrival', 'When the visa is granted (asks for the arrival date and a copy of the visa)', 'Placeholders: {{applicantName}}, {{applicationNumber}}, {{updateLink}} (the applicant’s private link), {{institution}}.')}
+            ${emailBlock('rejected', 'When an Approver rejects an application', 'Placeholders: {{applicantName}}, {{applicationNumber}}, {{reason}} (the Approver’s reason), {{institution}}. Remove {{reason}} to leave the reason out.')}
+          </div>`)}
+        <div class="flex justify-end"><button class="btn btn-primary">Save settings</button></div>
+      </form>
+    </div>`);
+
+  $('#settings-form', el).addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const body = {
+      reminderAfterHours: f.reminderAfterHours.value, reminderRepeatHours: f.reminderRepeatHours.value, visaFollowUpDays: f.visaFollowUpDays.value,
+      numberPrefix: f.numberPrefix.value, institutionName: f.institutionName.value,
+      emails: Object.fromEntries(['failed_validation', 'pack', 'visa_followup', 'arrival', 'rejected'].map((k) => [k, { subject: f[`${k}.subject`].value, body: f[`${k}.body`].value }])),
+    };
+    try { await api.put('/apps/enrollment/settings', body); toast('Settings saved.'); reload(); } catch (err) { toast(err.message, 'error'); }
+  });
+  $('#pack-file', el).addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try { await api.upload(`/apps/enrollment/settings/pack-documents?name=${encodeURIComponent(file.name)}`, file); toast('Document added.'); reload(); }
+    catch (err) { toast(err.message, 'error'); }
+  });
+  on(el, 'click', '[data-pack-remove]', async (_e, b) => {
+    const f = packDocuments.find((x) => x.id === Number(b.dataset.packRemove));
+    if (!(await confirmDialog({ title: 'Remove document?', message: `“${f.name}” will no longer be attached to new application packs.`, confirmLabel: 'Remove' }))) return;
+    try { await api.del(`/apps/enrollment/settings/pack-documents/${f.id}`); reload(); } catch (err) { toast(err.message, 'error'); }
+  });
+  $('#check-add', el).addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try { await api.post('/apps/enrollment/settings/checks', { label: e.target.label.value }); toast('Check added.'); reload(); } catch (err) { toast(err.message, 'error'); }
+  });
+  on(el, 'click', '[data-check-toggle]', async (_e, b) => {
+    const c = checks.find((x) => x.id === Number(b.dataset.checkToggle));
+    try { await api.patch(`/apps/enrollment/settings/checks/${c.id}`, { active: !c.active }); reload(); } catch (err) { toast(err.message, 'error'); }
+  });
+  on(el, 'click', '[data-check-edit]', async (_e, b) => {
+    const c = checks.find((x) => x.id === Number(b.dataset.checkEdit));
+    const li = b.closest('li');
+    mount(li, html`<form class="flex w-full flex-col gap-2">
+      <input name="label" class="input" value="${c.label}" maxlength="200" required>
+      <input name="description" class="input" value="${c.description || ''}" maxlength="500" placeholder="Description (optional)">
+      <div class="flex justify-end gap-2"><button type="button" data-cancel class="btn btn-secondary btn-sm">Cancel</button><button class="btn btn-primary btn-sm">Save</button></div>
+    </form>`);
+    $('[data-cancel]', li).addEventListener('click', reload);
+    $('form', li).addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try { await api.patch(`/apps/enrollment/settings/checks/${c.id}`, { label: e.target.label.value, description: e.target.description.value }); reload(); } catch (err) { toast(err.message, 'error'); }
+    });
+  });
+}
+
+/* ---------- the applications mailbox: emails that need attention ---------- */
+
+async function inboxView(el, ctx) {
+  ctx.setTitle('Applications mailbox');
+  const { status: st, mails } = await api.get('/apps/enrollment/inbox');
+  const reload = () => inboxView(el, ctx);
+  mount(el, html`
+    <a href="#/app/enrollment" class="mb-4 inline-flex items-center gap-1 text-sm text-slate-500 hover:text-slate-800">${icon('chevronLeft', 'size-4')} Applications</a>
+    ${pageHeader('Applications mailbox', 'Application emails are read automatically and logged as awaiting processing. The ones that could not be read are listed here.', st.configured ? html`<button data-action="check" class="btn btn-secondary">${icon('refresh', 'size-4')} Check now</button>` : '')}
+    <section class="card mb-4 p-5 text-sm">
+      ${st.configured ? html`
+        <p><span class="text-slate-500">Mailbox:</span> <span class="font-medium">${st.mailbox}</span> · checked every ${Math.round(st.intervalSeconds / 60) || 1} min</p>
+        <p class="mt-1"><span class="text-slate-500">Last check:</span> ${st.lastRunAt ? fmtDateTime(st.lastRunAt) : 'not yet'}${st.last ? ` · ${st.last.applications} new, ${st.last.attention} need attention` : ''}</p>
+        ${st.lastError ? html`<p class="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700">${st.lastError}</p>` : ''}`
+      : html`<p class="text-slate-600">The applications mailbox is not set up yet, so applications are logged by hand. An administrator adds the <code>ENROLLMENT_IMAP_</code> settings to the <code>.env</code> file and restarts the app.</p>`}
+    </section>
+    <h2 class="mb-2 text-base font-semibold text-slate-900">Needs attention <span class="text-slate-400">${mails.length}</span></h2>
+    ${mails.length ? html`<ul class="space-y-3">${mails.map((m) => html`
+      <li class="card p-4" data-mail="${m.id}">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div class="min-w-0"><p class="font-medium text-slate-900">${m.subject || '(no subject)'}</p>
+            <p class="text-xs text-slate-500">${m.from || 'Unknown sender'} · ${fmtDateTime(m.receivedAt)}</p>
+            <p class="mt-1 text-sm text-amber-700">${m.problem}</p></div>
+          <button type="button" data-open-mail="${m.id}" class="btn btn-sm btn-secondary">Open</button>
+        </div>
+        <div data-mail-body class="hidden"></div>
+      </li>`)}</ul>` : emptyState('Nothing needs attention', 'Every application email so far was read automatically.')}`);
+
+  if (st.configured) on(el, 'click', '[data-action=check]', async (_e, b) => {
+    b.disabled = true;
+    try { const r = await api.post('/apps/enrollment/inbox/check'); toast(r.result.ok ? `Checked: ${r.result.applications} new application(s), ${r.result.attention} need attention.` : r.result.error, r.result.ok ? 'success' : 'error'); reload(); }
+    catch (err) { toast(err.message, 'error'); b.disabled = false; }
+  });
+
+  on(el, 'click', '[data-open-mail]', async (_e, b) => {
+    const li = b.closest('[data-mail]');
+    const box = $('[data-mail-body]', li);
+    if (!box.classList.contains('hidden')) { box.classList.add('hidden'); return; }
+    const { mail: m } = await api.get(`/apps/enrollment/inbox/${li.dataset.mail}`);
+    mount(box, html`
+      <pre class="mt-3 max-h-96 overflow-auto rounded-lg bg-slate-50 p-3 text-xs whitespace-pre-wrap text-slate-700">${m.body || '(empty)'}</pre>
+      ${m.attachments.length ? html`<p class="mt-2 text-xs text-slate-500">Attachments (saved on the application): ${m.attachments.map((a) => a.name).join(', ')}</p>` : ''}
+      <form data-create class="mt-4 space-y-4 border-t border-slate-100 pt-4" novalidate>
+        <p class="text-sm font-medium text-slate-900">Log it as an application</p>
+        ${detailsForm({ applicantName: m.fromName || '', email: m.fromEmail || '', receivedOn: m.receivedAt.slice(0, 10) })}
+        <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
+        <div class="flex flex-wrap justify-end gap-2">
+          <button type="button" data-dismiss class="btn btn-secondary">Not an application: dismiss</button>
+          <button type="submit" class="btn btn-primary">Log application</button>
+        </div>
+      </form>`);
+    box.classList.remove('hidden');
+    const f = $('[data-create]', box);
+    const fail = (err) => { const e = $('[data-error]', f); e.textContent = err.message; e.classList.remove('hidden'); };
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const r = await api.post(`/apps/enrollment/inbox/${m.id}/create`, { applicantName: f.applicantName.value, email: f.email.value, phone: f.phone.value, notes: f.notes.value });
+        toast('Application logged.'); ctx.navigate(`/app/enrollment/${r.application.id}`);
+      } catch (err) { fail(err); }
+    });
+    $('[data-dismiss]', f).addEventListener('click', async () => {
+      if (!(await confirmDialog({ title: 'Dismiss this email?', message: 'It will be removed from this list. It stays in the mailbox’s Processed folder.', confirmLabel: 'Dismiss' }))) return;
+      try { await api.post(`/apps/enrollment/inbox/${m.id}/dismiss`, {}); toast('Dismissed.'); reload(); } catch (err) { fail(err); }
+    });
+  });
+}
+
+export default {
+  icon: 'enrollment',
+  async render(el, ctx) {
+    const [first] = ctx.path;
+    if (first === 'settings') return settingsView(el, ctx);
+    if (first === 'inbox') return inboxView(el, ctx);
+    if (first && /^\d+$/.test(first)) return detailView(el, ctx, Number(first));
+    return listView(el, ctx);
+  },
+};
