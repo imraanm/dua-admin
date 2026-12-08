@@ -443,12 +443,11 @@ async function settingsView(el, ctx) {
           : html`<p class="text-sm text-slate-500">None yet.</p>`}
         <label class="btn btn-secondary mt-3 cursor-pointer">${icon('upload', 'size-4')} Add document<input type="file" id="pack-file" class="sr-only"></label>`)}
       <form id="settings-form" class="space-y-4 lg:row-span-2">
-        ${section('Reminders and numbering', html`
+        ${section('Reminders', html`
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <label class="block"><span class="label">Remind coordinators after (hours)</span><input name="reminderAfterHours" type="number" min="1" class="input" value="${s.reminderAfterHours}"></label>
             <label class="block"><span class="label">Then remind again every (hours)</span><input name="reminderRepeatHours" type="number" min="1" class="input" value="${s.reminderRepeatHours}"></label>
             <label class="block"><span class="label">Visa follow-up email every (days)</span><input name="visaFollowUpDays" type="number" min="1" class="input" value="${s.visaFollowUpDays}"></label>
-            <label class="block"><span class="label">Application number prefix</span><input name="numberPrefix" class="input" value="${s.numberPrefix}" maxlength="12"><span class="mt-1 block text-xs text-slate-500">Numbers look like ${s.numberPrefix}-${new Date().getFullYear()}-0001 (stand-in format).</span></label>
             <label class="block"><span class="label">Institution name in emails</span><input name="institutionName" class="input" value="${s.institutionName}" maxlength="150" placeholder="${ctx.me ? 'DUA Admin' : ''}"></label>
           </div>`)}
         ${section('Emails to applicants', html`
@@ -468,7 +467,7 @@ async function settingsView(el, ctx) {
     const f = e.target;
     const body = {
       reminderAfterHours: f.reminderAfterHours.value, reminderRepeatHours: f.reminderRepeatHours.value, visaFollowUpDays: f.visaFollowUpDays.value,
-      numberPrefix: f.numberPrefix.value, institutionName: f.institutionName.value,
+      institutionName: f.institutionName.value,
       emails: Object.fromEntries(['failed_validation', 'pack', 'visa_followup', 'arrival', 'rejected'].map((k) => [k, { subject: f[`${k}.subject`].value, body: f[`${k}.body`].value }])),
     };
     try { await api.put('/apps/enrollment/settings', body); toast('Settings saved.'); reload(); } catch (err) { toast(err.message, 'error'); }

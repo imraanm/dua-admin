@@ -45,7 +45,7 @@ Tracks each application from the moment it arrives until the student arrives.
    automatically; coordinators can also log one by hand. Each gets an intake reference such as `ENR-2026-0001`.
 2. **Verification.** The coordinator marks every check *fine* or *not fine*. If any is not fine, a note is required,
    the status becomes *Failed verification* and the applicant is emailed to re-apply. If all are fine, an
-   application number is generated (stand-in format `APP-2026-0001`) and the Approvers are notified.
+   application number is generated: the year and a number that restarts each year, e.g. `2026-0001` and the Approvers are notified.
 3. **Approval.** The Approver approves (comment optional) or rejects (reason required; the applicant is emailed).
 4. **ATII letter.** Approved applications go to the ATII Letter Generator, who enters the ATII reference number and
    uploads the letter, then sends the application pack (the pack documents from Settings plus the letter, as email
@@ -72,7 +72,7 @@ Settings in `.env`: `ENROLLMENT_IMAP_HOST`, `_PORT` (993), `_SECURE` (true), `_U
 are in `server/apps/enrollment-mail.js` (`LABELS`).
 
 **Settings** (Institution Administrators): the verification checks, the pack documents, reminder and follow-up
-timing, the number prefix, the institution name, and the wording of every email to applicants.
+timing, the institution name, and the wording of every email to applicants.
 
 ## Notifications
 

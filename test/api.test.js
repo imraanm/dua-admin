@@ -251,7 +251,7 @@ test('verification: every check must be answered; all fine → numbered and awai
   const all = Object.fromEntries(checks.map((c) => [c.id, true]));
   const a = (await coord.post(`/apps/enrollment/${appId}/verify`, { checks: all })).application;
   assert.equal(a.status, 'awaiting_approval');
-  assert.match(a.applicationNumber, /^APP-\d{4}-\d{4}$/);
+  assert.match(a.applicationNumber, new RegExp(`^${new Date().getFullYear()}-\\d{4}$`));
   assert.equal(a.verification.passed, true);
   assert.equal((await coord.patch(`/apps/enrollment/${appId}`, { notes: 'x' })).status, 409); // no edits after verification
   const n = await appr.get('/notifications');
@@ -437,15 +437,14 @@ test('coordinators are reminded about applications awaiting processing too long'
   assert.equal((await admin.post('/apps/enrollment/settings/run-reminders', { at })).reminded, 0); // once per period
 });
 
-test('settings: checks, emails and numbering can be changed and are audited', async () => {
+test('settings: checks and emails can be changed and are audited', async () => {
   const s = await admin.get('/apps/enrollment/settings');
   assert.equal(s.settings.visaFollowUpDays, 14);
   assert.equal((await admin.post('/apps/enrollment/settings/checks', { label: 'Proof of address attached' })).status, 201);
   assert.ok((await admin.get('/apps/enrollment/settings')).checks.some((c) => c.label === 'Proof of address attached'));
-  const r = await admin.put('/apps/enrollment/settings', { numberPrefix: 'dua', emails: { rejected: { subject: 'About {{applicationNumber}}', body: 'Sorry {{applicantName}}.' } } });
-  assert.equal(r.settings.numberPrefix, 'DUA');
+  const r = await admin.put('/apps/enrollment/settings', { emails: { rejected: { subject: 'About {{applicationNumber}}', body: 'Sorry {{applicantName}}.' } } });
   assert.equal(r.settings.emails.rejected.subject, 'About {{applicationNumber}}');
-  assert.equal((await admin.put('/apps/enrollment/settings', { numberPrefix: 'A-B' })).status, 400);
+  assert.equal((await admin.put('/apps/enrollment/settings', { visaFollowUpDays: 0 })).status, 400);
   assert.ok((await admin.get('/admin/audit?action=enrollment.settings')).entries.length >= 1);
 });
 

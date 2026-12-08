@@ -60,7 +60,6 @@ const FIELDS = {
 /* ---------- settings ---------- */
 
 export const DEFAULT_SETTINGS = {
-  numberPrefix: 'APP',
   reminderAfterHours: 48,
   reminderRepeatHours: 24,
   visaFollowUpDays: 14,
@@ -285,10 +284,9 @@ function nextReference(receivedOn) {
 }
 
 /** Application number, given when an application passes verification. Placeholder format: <prefix>-<year>-<0001>. */
+/** The application number: the year and a number that starts again at 0001 each year, e.g. 2026-0001. */
 function nextApplicationNumber() {
-  const prefix = getSettings().numberPrefix || 'APP';
-  const year = localDate(new Date()).slice(0, 4);
-  const stem = `${prefix}-${year}-`;
+  const stem = `${localDate(new Date()).slice(0, 4)}-`;
   const last = db.prepare('SELECT application_number AS n FROM enrollment_applications WHERE application_number LIKE ? ORDER BY length(application_number) DESC, application_number DESC LIMIT 1').get(`${stem}%`);
   return `${stem}${String(last ? Number(last.n.slice(stem.length)) + 1 : 1).padStart(4, '0')}`;
 }
@@ -707,7 +705,6 @@ export default {
         return Math.round(n);
       };
       const next = {
-        numberPrefix: b.numberPrefix !== undefined ? str(b.numberPrefix, { field: 'Number prefix', max: 12, required: true }).toUpperCase() : cur.numberPrefix,
         reminderAfterHours: b.reminderAfterHours !== undefined ? num(b.reminderAfterHours, 'Remind after (hours)', 1, 24 * 60) : cur.reminderAfterHours,
         reminderRepeatHours: b.reminderRepeatHours !== undefined ? num(b.reminderRepeatHours, 'Repeat every (hours)', 1, 24 * 60) : cur.reminderRepeatHours,
         visaFollowUpDays: b.visaFollowUpDays !== undefined ? num(b.visaFollowUpDays, 'Visa follow-up (days)', 1, 365) : cur.visaFollowUpDays,
@@ -717,9 +714,8 @@ export default {
           body: b.emails?.[k]?.body !== undefined ? str(b.emails[k].body, { field: 'Email text', max: 10000, required: true }) : cur.emails[k].body,
         }])),
       };
-      if (!/^[A-Z0-9]+$/.test(next.numberPrefix)) throw httpError(400, 'The number prefix may only contain letters and digits.');
       const changes = {};
-      for (const k of ['numberPrefix', 'reminderAfterHours', 'reminderRepeatHours', 'visaFollowUpDays', 'institutionName']) if (cur[k] !== next[k]) changes[k] = { from: cur[k], to: next[k] };
+      for (const k of ['reminderAfterHours', 'reminderRepeatHours', 'visaFollowUpDays', 'institutionName']) if (cur[k] !== next[k]) changes[k] = { from: cur[k], to: next[k] };
       for (const k of Object.keys(next.emails)) if (JSON.stringify(cur.emails[k]) !== JSON.stringify(next.emails[k])) changes[`email:${k}`] = { from: '(previous text)', to: '(new text)' };
       saveSettings(next);
       if (Object.keys(changes).length) audit(req, 'enrollment.settings', { targetType: 'enrollment_settings', targetLabel: 'Enrollment settings', details: { changes } });
