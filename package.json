@@ -15,10 +15,15 @@
     "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
   },
   "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "@tesseract.js-data/eng": "^1.0.0",
     "express": "^5.1.0",
+    "heic-decode": "^2.1.0",
     "imapflow": "^2.12.2",
     "mailparser": "^3.15.2",
     "nodemailer": "^10.3.1",
+    "pdfjs-dist": "^6.5.438",
+    "tesseract.js": "^7.0.0",
     "web-push": "^4.0.0"
   },
   "devDependencies": {
