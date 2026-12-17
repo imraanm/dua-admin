@@ -117,23 +117,6 @@ The link works for a limited time; we will send you a new one if needed.
 Kind regards,
 {{institution}}`,
     },
-    document_retake: {
-      subject: 'Please send a clearer copy of your {{documents}}',
-      body: `Dear {{applicantName}},
-
-Thank you for your application to {{institution}}.
-
-We could not read the copy of your {{documents}} that came with your application:
-{{documentProblems}}
-
-Please take a new photo and upload it using this link, which works for a limited time:
-{{retakeLink}}
-
-For a clear photo: lay the document on a dark, flat surface, make sure all four corners show, and turn the flash off so there is no glare. We accept JPG, PNG, HEIC or PDF files up to about 10 MB.
-
-Kind regards,
-{{institution}}`,
-    },
     rejected: {
       subject: 'Your application {{applicationNumber}}',
       body: `Dear {{applicantName}},
@@ -148,8 +131,8 @@ Kind regards,
     },
   },
   institutionName: '',
-  // ID and passport copies: how clear they must be, and whether the applicant is emailed for a retake
-  documentQuality: { ...quality.QUALITY_DEFAULTS, emailApplicant: true },
+  // ID and passport copies: how clear they must be to pass the check
+  documentQuality: { ...quality.QUALITY_DEFAULTS },
 };
 
 function getSettings() {
@@ -236,7 +219,7 @@ const shape = (a, { full = false } = {}) => ({
 const filesDir = () => path.join(config.dataDir, 'files', 'enrollment');
 const fileInfo = (f) => (f ? {
   id: f.id, name: f.name, size: f.size, at: f.created_at,
-  ...(f.doc_type && { docType: f.doc_type, quality: f.quality ? JSON.parse(f.quality) : null, byApplicant: !!f.by_applicant, replaced: !f.active }),
+  ...(f.doc_type && { docType: f.doc_type, quality: f.quality ? JSON.parse(f.quality) : null }),
 } : null);
 const latestFile = (kind, appId) => db.prepare('SELECT * FROM enrollment_files WHERE kind = ? AND application_id = ? AND active = 1 ORDER BY id DESC LIMIT 1').get(kind, appId);
 const packDocuments = () => db.prepare("SELECT * FROM enrollment_files WHERE kind = 'pack' AND active = 1 ORDER BY id").all();
@@ -301,9 +284,6 @@ intake.setApplicationCreator((v, mail, attachments) => {
 
 /* ---------- ID and passport copies: are they clear enough? ---------- */
 
-// The applicant's link to upload a clearer copy works this long, and only while the application is still being processed
-const DOCS_LINK_DAYS = 21;
-const DOCS_LINK_STATUSES = ['awaiting_processing', 'awaiting_approval', 'awaiting_letter'];
 const running = new Map(); // application id → the check in progress
 
 /** Hosts the website's form links to (files on the website are fetched from these only). */
@@ -391,27 +371,12 @@ async function checkFile(a, f) {
 
 const unclear = (files) => files.filter((f) => f.result.verdict === 'poor').map((f) => ({ type: f.doc_type, name: f.name, problems: f.result.problems }));
 
-/** A fresh private link for the applicant to upload clearer copies. */
-function docsLink(a) {
-  const token = a.docs_token && a.docs_token_expires_at > now() ? a.docs_token : randomToken();
-  db.prepare('UPDATE enrollment_applications SET docs_token = ?, docs_token_expires_at = ? WHERE id = ?').run(token, new Date(Date.now() + DOCS_LINK_DAYS * 864e5).toISOString(), a.id);
-  return get(a.id);
-}
-
-/** Emails the applicant to retake the unclear copies (with their private upload link). */
-async function askForRetake(a, documents, req = null) {
-  const after = docsLink(a);
-  db.prepare('UPDATE enrollment_applications SET docs_retake_requested_at = ? WHERE id = ?').run(now(), a.id);
-  await emailApplicant(after, 'document_retake', { documents });
-  const actor = req ? undefined : { actor: { id: null, name: 'Document check', email: 'system' } };
-  audit(req, 'enrollment.document_retake', { ...actor, targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { documents: documents.map((d) => `${quality.DOCUMENT_LABEL[d.type]}: ${d.name}`) } });
-}
 
 /**
- * Checks the application's ID and passport copies. Unclear ones are flagged for the coordinator and, unless switched
- * off in Settings, the applicant is emailed once to upload a clearer copy. emailApplicant: false only re-checks.
+ * Checks the application's ID and passport copies. Unclear ones are flagged on the application, and the coordinators
+ * are told in the app (never the applicant). notify: false only re-checks quietly.
  */
-export function checkDocuments(id, { emailApplicant: email = true } = {}) {
+export function checkDocuments(id, { notify: tell = true } = {}) {
   if (running.has(id)) return running.get(id);
   const job = (async () => {
     let a = get(id);
@@ -425,7 +390,12 @@ export function checkDocuments(id, { emailApplicant: email = true } = {}) {
     if (poor.length) {
       audit(null, 'enrollment.document_unclear', { actor: { id: null, name: 'Document check', email: 'system' }, targetType: TARGET, targetId: id, targetLabel: label(a),
         details: { documents: poor.map((d) => `${quality.DOCUMENT_LABEL[d.type]} (${d.name}): ${d.problems.join(' ')}`) } });
-      if (email && getSettings().documentQuality.emailApplicant && !a.docs_retake_requested_at && a.email && DOCS_LINK_STATUSES.includes(a.status)) await askForRetake(a, poor);
+      if (tell) {
+        for (const uid of usersWithPermission('enrollment.validate')) {
+          notify(uid, { type: 'enrollment_documents', title: `${a.applicant_name}: ${poor.length === 1 ? `the ${poor[0].type === 'id' ? 'ID' : 'passport'} copy is` : 'the ID and passport copies are'} blurry or hard to read`,
+            body: 'Check it carefully before verifying.', link: `#/app/enrollment/${id}` });
+        }
+      }
     }
     return checked.map((f) => fileInfo(f));
   })().finally(() => running.delete(id));
@@ -437,16 +407,12 @@ export const documentChecksIdle = async () => { while (running.size) await Promi
 
 /** For the application page: the ID/passport copies and whether any is unclear. */
 function documentCheckState(a) {
-  const docs = db.prepare("SELECT * FROM enrollment_files WHERE kind = 'application' AND application_id = ? AND doc_type IS NOT NULL ORDER BY id").all(a.id).map(fileInfo);
-  const current = docs.filter((d) => !d.replaced);
+  const docs = db.prepare("SELECT * FROM enrollment_files WHERE kind = 'application' AND application_id = ? AND active = 1 AND doc_type IS NOT NULL ORDER BY id").all(a.id).map(fileInfo);
   return {
     running: running.has(a.id),
     checkedAt: a.docs_checked_at,
-    documents: current,
-    replaced: docs.filter((d) => d.replaced),
-    unclear: current.filter((d) => d.quality?.verdict === 'poor').length,
-    retakeRequestedAt: a.docs_retake_requested_at,
-    linkExpiresAt: a.docs_token && DOCS_LINK_STATUSES.includes(a.status) ? a.docs_token_expires_at : null,
+    documents: docs,
+    unclear: docs.filter((d) => d.quality?.verdict === 'poor').length,
   };
 }
 
@@ -481,7 +447,7 @@ function nextApplicationNumber() {
 const fill = (tpl, vars) => tpl.replace(/\{\{(\w+)\}\}/g, (_m, k) => vars[k] ?? '');
 
 /** Writes the email to the application (always) and sends it when there is an address. Never throws. */
-async function emailApplicant(a, kind, { reason = '', failedChecks = [], attachments = [], documents = [] } = {}) {
+async function emailApplicant(a, kind, { reason = '', failedChecks = [], attachments = [] } = {}) {
   const s = getSettings();
   const tpl = s.emails[kind];
   const vars = {
@@ -492,9 +458,6 @@ async function emailApplicant(a, kind, { reason = '', failedChecks = [], attachm
     institution: s.institutionName || config.appName,
     reason: reason ? `\n${kind === 'rejected' ? 'Reason' : 'Note'}: ${reason}\n` : '',
     failedChecks: failedChecks.map((c) => `- ${c}`).join('\n'),
-    retakeLink: a.docs_token ? `${config.appUrl}/p/enrollment/documents/${a.docs_token}` : '',
-    documents: documents.map((d) => quality.DOCUMENT_LABEL[d.type].replace(/ copy$/, '').replace(/^ID$/, 'ID')).filter((v, i, x) => x.indexOf(v) === i).join(' and ') || 'ID or passport',
-    documentProblems: documents.map((d) => `- ${quality.DOCUMENT_LABEL[d.type]} (${d.name}): ${d.problems.join(' ') || 'it could not be read.'}`).join('\n'),
   };
   const subject = fill(tpl.subject, vars).trim();
   const body = fill(tpl.body, vars).replace(/\n{3,}/g, '\n\n').trim();
@@ -682,7 +645,7 @@ export default {
     enrollment_optout: 'Applicants who stop the visa reminders',
     enrollment_visa: 'Applicants who update their visa status or arrival date',
     enrollment_received: 'New applications received by email, and emails that need attention',
-    enrollment_documents: 'Applicants who send a new ID or passport copy',
+    enrollment_documents: 'Blurry or unreadable ID and passport copies',
   },
   schema: `
     CREATE TABLE IF NOT EXISTS enrollment_applications (
@@ -770,11 +733,8 @@ export default {
     const ecols = db.prepare('PRAGMA table_info(enrollment_emails)').all().map((c) => c.name);
     if (!ecols.includes('attachments')) db.exec('ALTER TABLE enrollment_emails ADD COLUMN attachments TEXT');
     add('docs_checked_at', 'TEXT');           // when the ID / passport copies were last checked for clarity
-    add('docs_retake_requested_at', 'TEXT');  // when the applicant was asked for a clearer copy
-    add('docs_token', 'TEXT');                // the applicant's private link to upload clearer copies
-    add('docs_token_expires_at', 'TEXT');
     const fcols = db.prepare('PRAGMA table_info(enrollment_files)').all().map((c) => c.name);
-    for (const [col, type] of [['doc_type', 'TEXT'], ['quality', 'TEXT'], ['source_url', 'TEXT'], ['by_applicant', 'INTEGER NOT NULL DEFAULT 0']]) {
+    for (const [col, type] of [['doc_type', 'TEXT'], ['quality', 'TEXT'], ['source_url', 'TEXT']]) {
       if (!fcols.includes(col)) db.exec(`ALTER TABLE enrollment_files ADD COLUMN ${col} ${type}`); // doc_type: id | passport; quality: the clarity check (JSON)
     }
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_enrollment_number ON enrollment_applications(application_number)');
@@ -919,7 +879,6 @@ export default {
           minShortSide: b.documentQuality.minShortSide !== undefined ? num(b.documentQuality.minShortSide, 'Smallest photo size (pixels)', 100, 5000) : cur.documentQuality.minShortSide,
           minSharpness: b.documentQuality.minSharpness !== undefined ? num(b.documentQuality.minSharpness, 'Sharpness needed', 1, 1000) : cur.documentQuality.minSharpness,
           minReadableWords: b.documentQuality.minReadableWords !== undefined ? num(b.documentQuality.minReadableWords, 'Readable words needed', 1, 100) : cur.documentQuality.minReadableWords,
-          emailApplicant: b.documentQuality.emailApplicant !== undefined ? !!b.documentQuality.emailApplicant : cur.documentQuality.emailApplicant,
         },
         emails: Object.fromEntries(Object.keys(DEFAULT_SETTINGS.emails).map((k) => [k, {
           subject: b.emails?.[k]?.subject !== undefined ? str(b.emails[k].subject, { field: 'Subject', max: 200, required: true }) : cur.emails[k].subject,
@@ -1076,23 +1035,10 @@ export default {
       res.json({ application: shape(get(a.id), { full: true }) });
     });
 
-    /** Checks the ID and passport copies again (e.g. after changing the settings). Doesn't email the applicant. */
+    /** Checks the ID and passport copies again (e.g. after changing the settings). */
     r.post('/:id/documents/check', requirePerm('enrollment.validate'), async (req, res) => {
       const a = load(req);
-      await checkDocuments(a.id, { emailApplicant: false });
-      res.json({ application: shape(get(a.id), { full: true }) });
-    });
-
-    /** Coordinator: emails the applicant a link to upload a clearer ID or passport copy. */
-    r.post('/:id/documents/retake', requirePerm('enrollment.validate'), async (req, res) => {
-      const a = load(req);
-      if (!DOCS_LINK_STATUSES.includes(a.status)) throw httpError(409, 'Clearer copies can be asked for while the application is being processed.');
-      if (!a.email) throw httpError(400, 'The application has no email address. Add one first.');
-      const docs = db.prepare("SELECT * FROM enrollment_files WHERE kind = 'application' AND application_id = ? AND active = 1 AND doc_type IS NOT NULL ORDER BY id").all(a.id);
-      if (!docs.length) throw httpError(400, 'This application has no ID or passport copy to retake.');
-      const poor = docs.map((f) => ({ f, q: f.quality ? JSON.parse(f.quality) : null })).filter(({ q }) => q?.verdict !== 'good');
-      const list = (poor.length ? poor : docs.map((f) => ({ f, q: null }))).map(({ f, q }) => ({ type: f.doc_type, name: f.name, problems: q?.problems || [] }));
-      await askForRetake(a, list, req);
+      await checkDocuments(a.id, { notify: false });
       res.json({ application: shape(get(a.id), { full: true }) });
     });
 
@@ -1212,11 +1158,11 @@ export default {
   publicRouter() {
     const r = Router();
     const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    const page = (title, body, script = 'visa-upload') => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
       <title>${esc(title)}</title><link rel="stylesheet" href="/css/app.css"><meta name="robots" content="noindex"></head>
       <body class="min-h-dvh bg-slate-50"><main class="mx-auto max-w-lg px-4 py-12"><div class="card p-6">
       <p class="mb-4 text-sm font-semibold text-slate-500">${esc(getSettings().institutionName || config.appName)}</p>${body}</div></main>
-      <script type="module" src="/js/public/${script}.js"></script></body></html>`;
+      <script type="module" src="/js/public/visa-upload.js"></script></body></html>`;
     const done = (h, p) => page(h, `<h1 class="text-xl font-semibold text-slate-900">${esc(h)}</h1><p class="mt-2 text-sm text-slate-600">${esc(p)}</p>`);
     const gone = done('This link is no longer valid', 'Links in our emails work for a limited time. Please reply to our latest email, or wait for our next one with a new link.');
     /** The application for a link, or null when the link is unknown, expired, or there is nothing left to ask. */
@@ -1315,77 +1261,6 @@ export default {
         notify(id, { type: 'enrollment_visa', title: `${a.applicant_name} (${a.application_number}) uploaded their visa`, link: `#/app/enrollment/${a.id}` });
       }
       res.status(201).json({ ok: true, name: f.name });
-    });
-
-    /* ----- the applicant uploads a clearer ID or passport copy (link in the document_retake email) ----- */
-    const findDocs = (token) => {
-      if (typeof token !== 'string' || token.length < 20) return null;
-      const a = db.prepare('SELECT * FROM enrollment_applications WHERE docs_token = ?').get(token);
-      if (!a || !DOCS_LINK_STATUSES.includes(a.status) || !a.docs_token_expires_at || a.docs_token_expires_at < now()) return null;
-      return a;
-    };
-    const TIPS = `<ul class="mt-3 list-disc space-y-1 pl-5 text-sm text-slate-600">
-      <li>Lay the document on a <strong>dark, flat surface</strong>.</li>
-      <li>Make sure <strong>all four corners</strong> show, and the document fills most of the photo.</li>
-      <li>Turn the flash off and avoid <strong>glare</strong> or shadows over the writing.</li>
-      <li>Hold the phone still and let it focus before you take the photo.</li>
-      <li>JPG, PNG, HEIC or PDF, up to about 10 MB.</li></ul>`;
-    r.get('/documents/:token', (req, res) => {
-      res.setHeader('Cache-Control', 'no-store');
-      const a = findDocs(req.params.token);
-      if (!a) return res.status(404).send(gone);
-      const docs = db.prepare("SELECT * FROM enrollment_files WHERE kind = 'application' AND application_id = ? AND active = 1 AND doc_type IS NOT NULL ORDER BY id").all(a.id);
-      const isClear = (t) => { const d = docs.filter((x) => x.doc_type === t).at(-1); return !!d?.quality && JSON.parse(d.quality).verdict === 'good'; };
-      const types = [...new Set(docs.map((d) => d.doc_type))].sort((x, y) => isClear(x) - isClear(y) || x.localeCompare(y)); // unclear ones first
-      if (!types.length) types.push('id');
-      const named = (ts) => ts.map((t) => (t === 'id' ? 'ID copy' : 'passport copy')).join(' and ');
-      const unclearTypes = types.filter((t) => !isClear(t));
-      const block = (type, i) => {
-        const latest = docs.filter((d) => d.doc_type === type).at(-1);
-        const q = latest?.quality ? JSON.parse(latest.quality) : null;
-        const fine = q?.verdict === 'good';
-        const state = !latest ? ''
-          : fine ? `<p class="mt-1 text-sm text-emerald-700">${latest.by_applicant ? 'Received' : 'We have'}: ${esc(latest.name)}. This copy is clear, thank you.</p>`
-          : `<div class="mt-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
-              <p class="font-medium">${latest.by_applicant ? `The copy you just sent (${esc(latest.name)}) still isn’t clear enough:` : `The copy we have (${esc(latest.name)}) isn’t clear enough:`}</p>
-              <ul class="mt-1 list-disc pl-5">${(q?.problems?.length ? q.problems : ['It could not be read.']).map((p) => `<li>${esc(p)}</li>`).join('')}</ul>
-              <p class="mt-1">Please take a new photo and upload it.</p></div>`;
-        return `<section class="mt-4 rounded-lg border border-slate-200 p-4">
-          <h2 class="text-sm font-semibold text-slate-900">${i + 1}. ${quality.DOCUMENT_LABEL[type]}</h2>${state}
-          <label class="btn ${fine ? 'btn-secondary' : 'btn-primary'} mt-3 cursor-pointer">${latest && fine ? 'Upload a different copy' : 'Take or choose a photo'}<input type="file" class="sr-only" data-document-upload="/p/enrollment/documents/${esc(req.params.token)}/upload?type=${type}" accept="image/jpeg,image/png,image/heic,image/heif,.heic,.heif,application/pdf,.pdf"></label>
-          <p class="mt-2 hidden text-sm" data-upload-status></p></section>`;
-      };
-      res.send(page('A clearer copy of your documents', `
-        <h1 class="text-xl font-semibold text-slate-900">Please send a clearer copy</h1>
-        <p class="mt-2 text-sm text-slate-600">${unclearTypes.length
-          ? `${esc(a.applicant_name)}, we couldn’t clearly read the ${named(unclearTypes)} that came with your application. Please upload a new photo below.`
-          : `${esc(a.applicant_name)}, thank you: we have everything we need. You can still upload a different copy below.`} For a clear photo:</p>
-        ${TIPS}${types.map(block).join('')}`, 'document-upload'));
-    });
-    r.post('/documents/:token/upload', express.raw({ type: () => true, limit: '12mb' }), async (req, res, next) => {
-      try {
-        res.setHeader('Cache-Control', 'no-store');
-        const a = findDocs(req.params.token);
-        if (!a) return res.status(404).json({ error: 'This link is no longer valid.' });
-        const type = req.query.type === 'passport' ? 'passport' : 'id';
-        if (!Buffer.isBuffer(req.body) || !req.body.length) return res.status(400).json({ error: 'The file is empty.' });
-        if (req.body.length > quality.MAX_BYTES) return res.status(413).json({ error: 'The file is larger than 10 MB. Please send a smaller photo or scan.' });
-        const name = String(req.query.name || `${type}.jpg`);
-        const result = await quality.checkDocument(req.body, { type, name, mime: req.headers['content-type'], formNumber: formNumber(a, type), settings: getSettings().documentQuality });
-        if (result.verdict === 'unchecked') return res.status(400).json({ error: result.problems[0] || 'This file can’t be used. Please send a JPG, PNG, HEIC or PDF.' });
-        const f = tx(() => {
-          db.prepare("UPDATE enrollment_files SET active = 0 WHERE kind = 'application' AND application_id = ? AND doc_type = ? AND active = 1").run(a.id, type);
-          const saved = saveBuffer('application', a.id, name, req.headers['content-type'], req.body);
-          db.prepare('UPDATE enrollment_files SET doc_type = ?, quality = ?, by_applicant = 1 WHERE id = ?').run(type, JSON.stringify(result), saved.id);
-          return saved;
-        });
-        audit(null, 'enrollment.document_uploaded', { actor: { id: null, name: a.applicant_name, email: a.email || 'applicant' }, targetType: TARGET, targetId: a.id, targetLabel: label(a),
-          details: { document: quality.DOCUMENT_LABEL[type], file: f.name, clear: result.verdict === 'good', problems: result.problems } });
-        for (const id of usersWithPermission('enrollment.validate')) {
-          notify(id, { type: 'enrollment_documents', title: `${a.applicant_name} sent a new ${quality.DOCUMENT_LABEL[type].toLowerCase()}`, body: result.verdict === 'good' ? 'The new copy is clear.' : 'The new copy still looks unclear.', link: `#/app/enrollment/${a.id}` });
-        }
-        res.status(201).json({ ok: true, name: f.name, verdict: result.verdict, problems: result.problems });
-      } catch (err) { next(err); }
     });
     return r;
   },

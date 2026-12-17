@@ -2,7 +2,8 @@
  * Enrollment: is an ID or passport copy clear enough to read?
  *
  * Applicants photograph their ID or passport. Before a coordinator relies on the copy (and before it is read by OCR),
- * the app checks it the way a person would at a glance:
+ * the app checks it the way a person would at a glance, and flags unclear copies to the coordinator (in the app only;
+ * the applicant is never contacted about it):
  *
  *   1. Resolution: the photo or scan is big enough to hold readable text.
  *   2. Sharpness: the variance of the Laplacian (how strongly edges change) of the picture, scaled to a fixed size so
@@ -226,9 +227,9 @@ export async function checkDocument(buf, { type = 'id', name = '', mime = '', fo
   const s = { ...QUALITY_DEFAULTS, ...settings };
   const result = { verdict: 'unchecked', type, problems: [], checkedAt: new Date().toISOString() };
   if (!Buffer.isBuffer(buf) || !buf.length) return { ...result, problems: ['The file is empty.'] };
-  if (buf.length > MAX_BYTES) return { ...result, verdict: 'poor', problems: ['The file is larger than 10 MB. Please send a smaller photo or scan.'] };
+  if (buf.length > MAX_BYTES) return { ...result, verdict: 'poor', problems: ['The file is larger than 10 MB.'] };
   const kind = sniff(buf, name, mime);
-  if (!kind) return { ...result, problems: ['This kind of file can’t be checked. Please send a JPG, PNG, HEIC or PDF.'] };
+  if (!kind) return { ...result, problems: ['This kind of file can’t be checked (only JPG, PNG, HEIC and PDF can).'] };
   let canvas;
   let source;
   try {
@@ -237,16 +238,16 @@ export async function checkDocument(buf, { type = 'id', name = '', mime = '', fo
     source = out.pdfImage || { width: canvas.width, height: canvas.height };
   } catch (err) {
     console.warn(`[enrollment] could not open ${name || 'a document'} (${kind}):`, err.message);
-    return { ...result, problems: ['The file could not be opened. It may be damaged; please send it again.'] };
+    return { ...result, problems: ['The file could not be opened; it may be damaged.'] };
   }
   result.width = source.width;
   result.height = source.height;
   result.sharpness = sharpness(canvas);
 
   const problems = [];
-  if (Math.min(source.width, source.height) < s.minShortSide) problems.push(`The picture is too small (${source.width} × ${source.height} pixels). Please photograph the document closer, so it fills the frame.`);
+  if (Math.min(source.width, source.height) < s.minShortSide) problems.push(`The picture is too small (${source.width} × ${source.height} pixels) to read reliably.`);
   const blurry = result.sharpness < s.minSharpness;
-  if (blurry) problems.push('The picture is blurry. Hold the phone still, let it focus, and take the photo again in good light.');
+  if (blurry) problems.push('The picture is blurry.');
 
   try {
     const { text, words } = await ocr(canvas);
@@ -261,8 +262,8 @@ export async function checkDocument(buf, { type = 'id', name = '', mime = '', fo
       : (!!result.idNumber || result.mrz.found || good.length >= s.minReadableWords);
     if (!readable) {
       problems.push(type === 'passport'
-        ? 'The passport’s details can’t be read. Make sure the whole photo page shows, including the two lines of letters and <<< at the bottom, with no glare.'
-        : 'The writing on the ID can’t be read. Make sure the whole card or page shows, with no glare or shadow over the text.');
+        ? 'The passport’s details can’t be read: the two code lines (letters and <<<) at the bottom of the photo page weren’t found.'
+        : 'The writing on the ID can’t be read (it may be cut off, covered by glare, or out of focus).');
     }
   } catch (err) {
     console.error('[enrollment] OCR failed:', err.message);

@@ -75,13 +75,11 @@ are in `server/apps/enrollment-mail.js` (`LABELS`).
 "ID Copy" or "Passport", or a file named like one) are checked for blur (variance of the Laplacian), size, and readable
 text (OCR with Tesseract: a passport's two code lines at the bottom of the photo page, or readable text or a valid SA ID
 number on an ID). Other documents are not checked. JPG, PNG, HEIC and PDF (first page) are read. An unclear copy is
-flagged on the application, with what is wrong; and the applicant is emailed once with a private link
-(`/p/enrollment/documents/<token>`, 21 days, while the application is being processed) to upload a new photo, with tips:
-dark, flat surface, all four corners, no glare, up to about 10 MB. Each upload is checked straight away and the
-applicant is told if it is still unclear; the coordinator is notified either way. Coordinators can **Check again** or
-**Ask the applicant for a clearer copy** from the application. When the form only links to the file on the website,
-the file is downloaded from the hosts in `ENROLLMENT_DOCUMENT_HOSTS` (default `dua.org.za`). The thresholds and the
-automatic email are settings. Code: `server/apps/enrollment-docquality.js`.
+flagged on the application with what is wrong, and the coordinators get an in-app notification. **The applicant is
+never emailed about it**: the coordinator decides what to do. Coordinators can **Check again** from the application.
+When the form only links to the file on the website,
+the file is downloaded from the hosts in `ENROLLMENT_DOCUMENT_HOSTS` (default `dua.org.za`). The thresholds are
+settings. Code: `server/apps/enrollment-docquality.js`.
 
 **Settings** (Institution Administrators): the verification checks, ID and passport copy checks, the pack documents, reminder and follow-up
 timing, the institution name, and the wording of every email to applicants.

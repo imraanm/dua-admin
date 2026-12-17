@@ -1,7 +1,7 @@
 /**
  * ID and passport copies: the clarity check (blur, size, readable text) on sample photos, and the round trip: an
- * application email with a blurry ID copy → flagged and the applicant emailed → the applicant uploads a clearer photo
- * through their private link.
+ * application email with a blurry ID copy → flagged on the application and the coordinators notified in the app, with
+ * no email to the applicant.
  * The sample photos are made by test/fixtures/documents/make.mjs (fictional specimen details).
  */
 import { test, before, after } from 'node:test';
@@ -36,7 +36,7 @@ test('blurry photos are unclear: blurry and unreadable', async () => {
   for (const [name, type] of [['passport-blurry.jpg', 'passport'], ['id-blurry.jpg', 'id']]) {
     const r = await q.checkDocument(sample(name), { type });
     assert.equal(r.verdict, 'poor', name);
-    assert.ok(r.problems.some((p) => /blurry/.test(p)), name);
+    assert.ok(r.problems.includes('The picture is blurry.'), name);
     assert.ok(r.problems.some((p) => /can’t be read/.test(p)), name);
   }
 });
@@ -169,7 +169,7 @@ async function checked(id) {
   throw new Error('the documents were not checked');
 }
 
-test('a blurry ID copy is flagged and the applicant is asked for a clearer one, which they upload', async () => {
+test('a blurry ID copy is flagged for the coordinator in the app, and the applicant is not emailed', async () => {
   assert.equal((await call('POST', '/auth/login', { email: 'coordinator@institution.local', password: 'Password123' })).status, 200);
   assert.equal((await call('POST', '/apps/enrollment/inbox/check')).result.applications, 1);
   const id = (await call('GET', '/apps/enrollment?q=Testman')).applications[0].id;
@@ -179,71 +179,33 @@ test('a blurry ID copy is flagged and the applicant is asked for a clearer one, 
   const dc = a.documentCheck;
   assert.deepEqual(dc.documents.map((f) => [f.name, f.docType, f.quality.verdict]), [['id-copy.jpg', 'id', 'poor'], ['passport.jpg', 'passport', 'good']]);
   assert.equal(dc.unclear, 1);
-  assert.ok(dc.retakeRequestedAt);
+  assert.deepEqual(dc.documents[0].quality.problems.slice(0, 1), ['The picture is blurry.']);
   assert.equal(a.applicationFiles.find((f) => f.name === 'report-card.pdf').docType, undefined);
 
-  // The applicant was emailed once, with what is wrong and a private link
-  const mails = a.emails.filter((m) => m.kind === 'document_retake');
-  assert.equal(mails.length, 1);
-  assert.equal(mails[0].to, 'yusuf.testman@example.com');
-  assert.match(mails[0].subject, /clearer copy of your ID/);
-  assert.match(mails[0].body, /ID copy \(id-copy\.jpg\): The picture is blurry/);
-  const link = /(http\S+\/p\/enrollment\/documents\/\S+)/.exec(mails[0].body)[1];
-  assert.ok(link.startsWith(BASE));
+  // The applicant is never emailed about it, and there is no upload page
+  assert.equal(a.emails.length, 0);
+  assert.equal(fs.existsSync(path.join(DATA_DIR, 'outbox')) ? fs.readdirSync(path.join(DATA_DIR, 'outbox')).length : 0, 0);
+  assert.equal((await call('POST', `/apps/enrollment/${id}/documents/retake`, {})).status, 404);
 
-  // Checking again doesn't email again
+  // The coordinators are told in the app, once; checking again doesn't notify again
+  const notes = () => call('GET', '/notifications').then((r) => r.notifications.filter((x) => x.type === 'enrollment_documents'));
+  const first = await notes();
+  assert.equal(first.length, 1);
+  assert.match(first[0].title, /Yusuf Testman: the ID copy is blurry or hard to read/);
   a = (await call('POST', `/apps/enrollment/${id}/documents/check`, {})).application;
-  assert.equal(a.emails.filter((m) => m.kind === 'document_retake').length, 1);
-
-  // The applicant's page explains what to fix and how to photograph the document
-  let page = await (await fetch(link)).text();
-  assert.match(page, /dark, flat surface/);
-  assert.match(page, /all four corners/);
-  assert.match(page, /The picture is blurry/);
-  assert.match(page, /JPG, PNG, HEIC or PDF/);
-
-  const upload = (file, type = 'id') => fetch(`${link}/upload?type=${type}&name=${encodeURIComponent(file)}`, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: sample(file) }).then(async (r) => ({ status: r.status, ...(await r.json()) }));
-  // Another blurry one is kept but the applicant is warned again
-  const again = await upload('id-blurry.jpg');
-  assert.equal(again.status, 201);
-  assert.equal(again.verdict, 'poor');
-  page = await (await fetch(link)).text();
-  assert.match(page, /still isn’t clear enough/);
-  // Not a picture: refused
-  const bad = await fetch(`${link}/upload?type=id&name=id.docx`, { method: 'POST', body: 'PK\x03\x04 word' });
-  assert.equal(bad.status, 400);
-  // A sharp one replaces it
-  const good = await upload('id-sharp.jpg');
-  assert.equal(good.verdict, 'good');
-  page = await (await fetch(link)).text();
-  assert.match(page, /This copy is clear, thank you/);
-
-  a = (await call('GET', `/apps/enrollment/${id}`)).application;
-  const now = a.documentCheck.documents.find((f) => f.docType === 'id');
-  assert.equal(now.name, 'id-sharp.jpg');
-  assert.equal(now.byApplicant, true);
-  assert.equal(now.quality.numberOnCopy, true);
-  assert.equal(a.documentCheck.unclear, 0);
-  assert.equal(a.documentCheck.replaced.length, 2);
-  assert.ok((await call('GET', '/notifications')).notifications.some((x) => x.type === 'enrollment_documents'));
-  const history = (await call('GET', `/apps/enrollment/${id}/history`)).entries.map((e) => e.action);
-  for (const action of ['enrollment.document_unclear', 'enrollment.document_retake', 'enrollment.document_uploaded']) assert.ok(history.includes(action), action);
-
-  // The coordinator can ask again; the link stops working once the application is no longer being processed
-  a = (await call('POST', `/apps/enrollment/${id}/documents/retake`, {})).application;
-  assert.equal(a.emails.filter((m) => m.kind === 'document_retake').length, 2);
-  const checks = (await call('GET', `/apps/enrollment/${id}`)).checks;
-  await call('POST', `/apps/enrollment/${id}/verify`, { checks: Object.fromEntries(checks.map((c) => [c.id, false])), note: 'Testing.' });
-  assert.equal((await fetch(link)).status, 404);
+  assert.equal(a.documentCheck.unclear, 1);
+  assert.equal((await notes()).length, 1);
+  assert.equal(a.emails.length, 0);
+  assert.ok((await call('GET', `/apps/enrollment/${id}/history`)).entries.some((e) => e.action === 'enrollment.document_unclear'));
 });
 
-test('the clarity settings can be changed, and the automatic email switched off', async () => {
+test('the clarity settings can be changed', async () => {
   cookie = '';
   assert.equal((await call('POST', '/auth/login', { email: 'admin@institution.local', password: 'ChangeMe!2026' })).status, 200);
   await call('POST', '/auth/change-password', { currentPassword: 'ChangeMe!2026', newPassword: 'A-much-longer-Passw0rd!' });
-  const r = await call('PUT', '/apps/enrollment/settings', { documentQuality: { minSharpness: 40, emailApplicant: false } });
+  const r = await call('PUT', '/apps/enrollment/settings', { documentQuality: { minSharpness: 40 } });
   assert.equal(r.status, 200, r.error);
-  assert.deepEqual(r.settings.documentQuality, { minShortSide: 600, minSharpness: 40, minReadableWords: 6, emailApplicant: false });
+  assert.deepEqual(r.settings.documentQuality, { minShortSide: 600, minSharpness: 40, minReadableWords: 6 });
   assert.equal((await call('PUT', '/apps/enrollment/settings', { documentQuality: { minSharpness: 0 } })).status, 400);
-  assert.match(r.settings.emails.document_retake.body, /\{\{retakeLink\}\}/);
+  assert.equal(r.settings.emails.document_retake, undefined);
 });

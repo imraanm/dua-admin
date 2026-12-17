@@ -12,7 +12,7 @@ import { pageHeader, statusBadge, badge, fmtDate, fmtDateTime, relTime, emptySta
 const TONE = { awaiting_processing: 'amber', awaiting_approval: 'blue', awaiting_letter: 'violet', pack_sent: 'blue', arrived: 'green', rejected: 'red', failed_validation: 'red' };
 const FIELD = { applicantName: 'Applicant', email: 'Email', phone: 'Phone', receivedOn: 'Received on', notes: 'Notes' };
 const EMAIL_STATUS = { sent: ['Sent', 'green'], saved: ['Saved, not sent (email not set up)', 'amber'], failed: ['Failed', 'red'], no_address: ['Not sent: no email address', 'amber'] };
-const EMAIL_KIND = { document_retake: 'Clearer ID or passport copy', failed_validation: 'Failed verification', rejected: 'Rejected', pack: 'Application pack', visa_followup: 'Visa follow-up', arrival: 'Arrival date and visa' };
+const EMAIL_KIND = { failed_validation: 'Failed verification', rejected: 'Rejected', pack: 'Application pack', visa_followup: 'Visa follow-up', arrival: 'Arrival date and visa' };
 // A form answer; a file answer reads "name (https://link)" and becomes a link to the file on the website
 // Opens the copy saved from the email when there is one, otherwise the file on the website.
 const formValue = (v, files = []) => html`${String(v).split('\n').map((line) => {
@@ -42,24 +42,20 @@ const qualityBadge = (q) => (q ? badge(...VERDICT[q.verdict]) : badge('Not check
 function documentQualityBody(a, ctx) {
   const dc = a.documentCheck;
   const canAct = ctx.can('enrollment.validate');
-  const open = ['awaiting_processing', 'awaiting_approval', 'awaiting_letter'].includes(a.status);
   if (!dc.documents.length) {
     return html`<p class="text-sm text-slate-500">${dc.running ? 'Checking…' : 'No ID or passport copy was found on this application (files are recognised by a form answer such as “ID Copy” or “Passport”, or a file name with “ID” or “passport” in it).'}</p>`;
   }
   return html`
     ${dc.unclear ? html`<div class="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">${icon('alert', 'size-4 inline -mt-0.5')}
-      ${dc.unclear === 1 ? 'One copy is' : `${dc.unclear} copies are`} blurry or hard to read. Check ${dc.unclear === 1 ? 'it' : 'them'} carefully before verifying${dc.retakeRequestedAt ? '.' : ', or ask the applicant for a clearer copy.'}</div>` : ''}
+      ${dc.unclear === 1 ? 'One copy is' : `${dc.unclear} copies are`} blurry or hard to read. Check ${dc.unclear === 1 ? 'it' : 'them'} carefully before verifying.</div>` : ''}
     <ul class="divide-y divide-slate-100">${dc.documents.map((f) => html`
       <li class="py-2 first:pt-0 last:pb-0 text-sm">
-        <div class="flex flex-wrap items-center gap-2"><span class="font-medium">${DOC_LABEL[f.docType]}</span>${qualityBadge(f.quality)}${f.byApplicant ? badge('Sent through the retake link', 'blue') : ''}</div>
+        <div class="flex flex-wrap items-center gap-2"><span class="font-medium">${DOC_LABEL[f.docType]}</span>${qualityBadge(f.quality)}</div>
         <div class="mt-0.5">${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</div>
         ${f.quality?.problems?.length ? html`<ul class="mt-1 list-disc pl-5 text-xs text-rose-700">${f.quality.problems.map((p) => html`<li>${p}</li>`)}</ul>` : ''}
         ${f.quality && f.quality.verdict !== 'unchecked' ? html`<p class="mt-1 text-xs text-slate-500">${f.quality.width} × ${f.quality.height} px · sharpness ${f.quality.sharpness} · ${f.quality.readableWords ?? '?'} words read${f.quality.mrz?.found ? ` · passport code line found${f.quality.mrz.valid ? ' and valid' : ''}` : ''}${f.quality.idNumber ? ` · ID number ${f.quality.idNumber} read` : ''}${f.quality.numberOnCopy === true ? ' · the number on the form appears on the copy' : f.quality.numberOnCopy === false ? ' · the number on the form couldn’t be found on the copy (check by eye)' : ''}</p>` : ''}
       </li>`)}</ul>
-    ${dc.replaced.length ? html`<details class="mt-2 text-xs text-slate-500"><summary class="cursor-pointer">Earlier copies (${dc.replaced.length})</summary><ul class="mt-1 space-y-1">${dc.replaced.map((f) => html`<li>${DOC_LABEL[f.docType]}: ${fileLink(f)} ${qualityBadge(f.quality)}</li>`)}</ul></details>` : ''}
-    ${dc.retakeRequestedAt ? html`<p class="mt-3 text-xs text-slate-500">${icon('mail', 'size-3.5 inline -mt-0.5')} The applicant was asked for a clearer copy on ${fmtDateTime(dc.retakeRequestedAt)}${dc.linkExpiresAt ? `; their upload link works until ${fmtDate(dc.linkExpiresAt.slice(0, 10))}` : ''}.</p>` : ''}
     ${canAct ? html`<div class="mt-3 flex flex-wrap gap-2">
-      ${open && a.email ? html`<button type="button" data-doc-action="retake" class="btn btn-secondary">${icon('mail', 'size-4')} ${dc.retakeRequestedAt ? 'Ask again for a clearer copy' : 'Ask the applicant for a clearer copy'}</button>` : ''}
       <button type="button" data-doc-action="check" class="btn btn-ghost">${icon('refresh', 'size-4')} Check again</button></div>` : ''}`;
 }
 
@@ -169,8 +165,7 @@ function historyHtml(entries) {
     'enrollment.approved': 'approved the application', 'enrollment.rejected': 'rejected the application',
     'enrollment.pack_sent': 'sent the application pack', 'enrollment.visa': 'updated the visa status', 'enrollment.letter_upload': 'uploaded the ATII letter', 'enrollment.returned': 'declined the application and sent it back to the coordinators',
     'enrollment.visa_document': 'added the visa document', 'enrollment.arrived': 'marked the student as arrived', 'enrollment.applicant_stopped': 'asked to stop the follow-up emails',
-    'enrollment.document_unclear': 'found an unclear ID or passport copy', 'enrollment.document_retake': 'asked the applicant for a clearer copy',
-    'enrollment.document_uploaded': 'sent a new copy through the retake link',
+    'enrollment.document_unclear': 'found an unclear ID or passport copy',
   };
   const val = (k, v) => (v == null || v === '' ? html`<span class="text-slate-400">none</span>` : k === 'receivedOn' ? fmtDate(v) : v);
   return html`<ol class="space-y-3">${entries.map((e) => {
@@ -189,8 +184,8 @@ function historyHtml(entries) {
         ${d.reference && e.action === 'enrollment.pack_sent' ? html`<p class="mt-0.5 text-xs text-slate-500">ATII reference ${d.reference} · ${(d.documents || []).join(', ')}</p>` : ''}
         ${e.action === 'enrollment.visa' ? html`<p class="mt-0.5 text-xs text-slate-500">${d.status || 'No status'}${d.arrivalDate ? ` · arriving ${fmtDate(d.arrivalDate)}` : ''}${d.followUps ? ` · follow-up emails ${d.followUps}` : ''}</p>` : ''}
         ${e.action === 'enrollment.arrived' && d.date ? html`<p class="mt-0.5 text-xs text-slate-500">Arrived ${fmtDate(d.date)}</p>` : ''}
-        ${d.file ? html`<p class="mt-0.5 text-xs text-slate-500">${d.document ? `${d.document}: ` : ''}${d.file}${d.clear === true ? ' (clear)' : d.clear === false ? ' (still unclear)' : ''}</p>` : ''}
-        ${/document_(unclear|retake)/.test(e.action) && d.documents?.length ? html`<ul class="mt-0.5 space-y-0.5 text-xs text-slate-500">${d.documents.map((x) => html`<li>${x}</li>`)}</ul>` : ''}
+        ${d.file ? html`<p class="mt-0.5 text-xs text-slate-500">${d.file}</p>` : ''}
+        ${e.action === 'enrollment.document_unclear' && d.documents?.length ? html`<ul class="mt-0.5 space-y-0.5 text-xs text-slate-500">${d.documents.map((x) => html`<li>${x}</li>`)}</ul>` : ''}
       </div>
     </li>`;
   })}</ol>`;
@@ -400,14 +395,10 @@ async function detailView(el, ctx, id) {
   });
 
   on(el, 'click', '[data-doc-action]', async (_e, b) => {
-    const retake = b.dataset.docAction === 'retake';
-    if (retake && !(await confirmDialog({ title: 'Ask for a clearer copy?', message: `${a.applicantName} will be emailed a private link to upload a new photo of their ID or passport.`, confirmLabel: 'Send email' }))) return;
     b.disabled = true;
-    if (!retake) b.textContent = 'Checking…';
-    try {
-      await api.post(`/apps/enrollment/${id}/documents/${retake ? 'retake' : 'check'}`, {});
-      toast(retake ? 'The applicant has been emailed.' : 'Checked again.'); reload();
-    } catch (err) { toast(err.message, 'error'); b.disabled = false; }
+    b.textContent = 'Checking…';
+    try { await api.post(`/apps/enrollment/${id}/documents/check`, {}); toast('Checked again.'); reload(); }
+    catch (err) { toast(err.message, 'error'); b.disabled = false; }
   });
 
   $('#visa-form', el)?.addEventListener('submit', async (e) => {
@@ -509,8 +500,7 @@ async function settingsView(el, ctx) {
             <label class="block"><span class="label">Institution name in emails</span><input name="institutionName" class="input" value="${s.institutionName}" maxlength="150" placeholder="${ctx.me ? 'DUA Admin' : ''}"></label>
           </div>`)}
         ${section('ID and passport copies', html`
-          <p class="mb-3 text-sm text-slate-600">ID and passport copies that come with an application are checked for blur, size and readable text. Unclear copies are flagged on the application.</p>
-          <label class="mb-4 flex items-start gap-2 text-sm"><input type="checkbox" name="dq.emailApplicant" class="mt-0.5 accent-brand-600" ${s.documentQuality.emailApplicant ? 'checked' : ''}><span>Email the applicant straight away to upload a clearer copy (once per application; coordinators can ask again)</span></label>
+          <p class="mb-3 text-sm text-slate-600">ID and passport copies that come with an application are checked for blur, size and readable text. Unclear copies are flagged on the application and coordinators are notified in the app. Applicants are not emailed.</p>
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <label class="block"><span class="label">Smallest photo (pixels, short side)</span><input name="dq.minShortSide" type="number" min="100" class="input" value="${s.documentQuality.minShortSide}"></label>
             <label class="block"><span class="label">Sharpness needed</span><input name="dq.minSharpness" type="number" min="1" class="input" value="${s.documentQuality.minSharpness}"></label>
@@ -523,7 +513,6 @@ async function settingsView(el, ctx) {
             ${emailBlock('pack', 'The application pack', 'Placeholders: {{applicantName}}, {{applicationNumber}}, {{letterReference}} (ATII reference number), {{institution}}. The pack documents and the ATII letter are attached.')}
             ${emailBlock('visa_followup', 'Visa follow-up (repeats until the applicant answers in full, opts out, or the visa is refused)', 'Placeholders: {{applicantName}}, {{applicationNumber}}, {{packSentOn}}, {{letterReference}}, {{updateLink}} (the applicant’s private link to answer and opt out), {{institution}}.')}
             ${emailBlock('arrival', 'When the visa is granted (asks for the arrival date and a copy of the visa)', 'Placeholders: {{applicantName}}, {{applicationNumber}}, {{updateLink}} (the applicant’s private link), {{institution}}.')}
-            ${emailBlock('document_retake', 'When an ID or passport copy is unclear (asks for a clearer copy)', 'Placeholders: {{applicantName}}, {{documents}} (e.g. “ID” or “passport”), {{documentProblems}} (what is wrong with each copy), {{retakeLink}} (the applicant’s private upload link), {{institution}}.')}
             ${emailBlock('rejected', 'When an Approver rejects an application', 'Placeholders: {{applicantName}}, {{applicationNumber}}, {{reason}} (the Approver’s reason), {{institution}}. Remove {{reason}} to leave the reason out.')}
           </div>`)}
         <div class="flex justify-end"><button class="btn btn-primary">Save settings</button></div>
@@ -536,8 +525,8 @@ async function settingsView(el, ctx) {
     const body = {
       reminderAfterHours: f.reminderAfterHours.value, reminderRepeatHours: f.reminderRepeatHours.value, visaFollowUpDays: f.visaFollowUpDays.value,
       institutionName: f.institutionName.value,
-      documentQuality: { emailApplicant: f['dq.emailApplicant'].checked, minShortSide: f['dq.minShortSide'].value, minSharpness: f['dq.minSharpness'].value, minReadableWords: f['dq.minReadableWords'].value },
-      emails: Object.fromEntries(['failed_validation', 'pack', 'visa_followup', 'arrival', 'document_retake', 'rejected'].map((k) => [k, { subject: f[`${k}.subject`].value, body: f[`${k}.body`].value }])),
+      documentQuality: { minShortSide: f['dq.minShortSide'].value, minSharpness: f['dq.minSharpness'].value, minReadableWords: f['dq.minReadableWords'].value },
+      emails: Object.fromEntries(['failed_validation', 'pack', 'visa_followup', 'arrival', 'rejected'].map((k) => [k, { subject: f[`${k}.subject`].value, body: f[`${k}.body`].value }])),
     };
     try { await api.put('/apps/enrollment/settings', body); toast('Settings saved.'); reload(); } catch (err) { toast(err.message, 'error'); }
   });
