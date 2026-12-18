@@ -31,6 +31,7 @@ export const MAX_BYTES = 10 * 1024 * 1024 + 512 * 1024; // "about 10 MB"
 
 const SHARPNESS_SIDE = 1000;
 const OCR_SIDE = 2000;
+const OCR_MIN_SIDE = 1400;
 
 /* ---------- which documents are ID or passport copies ---------- */
 
@@ -76,15 +77,20 @@ async function toCanvas(buf, kind) {
     const doc = await task.promise;
     try {
       const page = await doc.getPage(1);
-      let viewport = page.getViewport({ scale: 200 / 72 });
+      // A scanned page is drawn at the scan's own resolution (at least 200, at most 600 dpi), so a card that fills
+      // only part of an A4 scan keeps enough pixels to be read once it is cropped out.
+      const pdfImage = await largestImageSize(page, pdfjs);
+      const base = page.getViewport({ scale: 1 });
+      const dpiScale = Math.min(600 / 72, Math.max(200 / 72, pdfImage ? pdfImage.width / base.width : 0));
+      let viewport = page.getViewport({ scale: dpiScale });
       const long = Math.max(viewport.width, viewport.height);
-      if (long > 4000) viewport = page.getViewport({ scale: (200 / 72) * (4000 / long) });
+      if (long > 5000) viewport = page.getViewport({ scale: dpiScale * (5000 / long) });
       const c = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
       const ctx = c.getContext('2d');
       ctx.fillStyle = '#fff';
       ctx.fillRect(0, 0, c.width, c.height);
       await page.render({ canvasContext: ctx, canvas: c, viewport }).promise;
-      return { canvas: c, pdfPages: doc.numPages, pdfImage: await largestImageSize(page, pdfjs) };
+      return { canvas: c, pdfPages: doc.numPages, pdfImage };
     } finally { await task.destroy(); }
   }
   const img = await loadImage(buf);
@@ -109,8 +115,9 @@ async function largestImageSize(page, pdfjs) {
 }
 
 /** The picture scaled so its long side is `side` (never enlarged), as 8-bit grey values. */
-function grey(canvas, side) {
-  const scale = Math.min(1, side / Math.max(canvas.width, canvas.height));
+function grey(canvas, side, { enlargeTo = 0 } = {}) {
+  const long = Math.max(canvas.width, canvas.height);
+  const scale = long < enlargeTo ? enlargeTo / long : Math.min(1, side / long);
   const w = Math.max(1, Math.round(canvas.width * scale));
   const h = Math.max(1, Math.round(canvas.height * scale));
   const c = createCanvas(w, h);
@@ -121,6 +128,45 @@ function grey(canvas, side) {
   const g = new Float32Array(w * h);
   for (let i = 0, j = 0; j < g.length; i += 4, j++) g[j] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
   return { w, h, g, canvas: c };
+}
+
+/**
+ * The part of the picture the document is on. A scanner page is mostly empty paper with the card in one corner; this
+ * finds the area that differs from the page's edge colour and crops to it (at full resolution) so the card's writing
+ * is big enough to read. A phone photo that fills the frame comes back unchanged.
+ */
+export function cropToDocument(canvas) {
+  const { w, h, g } = grey(canvas, 1000);
+  if (w < 20 || h < 20) return canvas;
+  const edge = [];
+  for (let x = 0; x < w; x++) edge.push(g[x], g[(h - 1) * w + x]);
+  for (let y = 0; y < h; y++) edge.push(g[y * w], g[y * w + w - 1]);
+  edge.sort((a, b) => a - b);
+  const bg = edge[Math.floor(edge.length / 2)];
+  const rows = new Uint32Array(h);
+  const cols = new Uint32Array(w);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (Math.abs(g[y * w + x] - bg) > 40) { rows[y]++; cols[x]++; }
+  const span = (counts, other) => {
+    const min = Math.max(2, other * 0.02);
+    let a = 0;
+    let b = counts.length - 1;
+    while (a < b && counts[a] < min) a++;
+    while (b > a && counts[b] < min) b--;
+    return [a, b];
+  };
+  const [y0, y1] = span(rows, w);
+  const [x0, x1] = span(cols, h);
+  if (x1 - x0 < w * 0.05 || y1 - y0 < h * 0.05) return canvas; // nothing found
+  if ((x1 - x0) * (y1 - y0) > w * h * 0.8) return canvas; // already fills the picture
+  const k = canvas.width / w;
+  const pad = 0.03 * Math.max(x1 - x0, y1 - y0);
+  const sx = Math.max(0, Math.floor((x0 - pad) * k));
+  const sy = Math.max(0, Math.floor((y0 - pad) * k));
+  const sw = Math.min(canvas.width - sx, Math.ceil((x1 - x0 + 2 * pad) * k));
+  const sh = Math.min(canvas.height - sy, Math.ceil((y1 - y0 + 2 * pad) * k));
+  const c = createCanvas(sw, sh);
+  c.getContext('2d').drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+  return c;
 }
 
 /* ---------- the measures ---------- */
@@ -199,7 +245,8 @@ export async function closeOcr() {
 /** Reads the text (one OCR at a time, so a burst of uploads doesn't use every core). */
 function ocr(canvas) {
   const run = async () => {
-    const { canvas: small } = grey(canvas, OCR_SIDE);
+    // A small crop (a card cut out of a scanned page) is enlarged so its writing is big enough for OCR
+    const { canvas: small } = grey(canvas, OCR_SIDE, { enlargeTo: OCR_MIN_SIDE });
     const worker = await ocrWorker();
     const { data } = await worker.recognize(await small.encode('png'), {}, { text: true, blocks: true });
     const words = (data.blocks || []).flatMap((b) => b.paragraphs || []).flatMap((p) => p.lines || []).flatMap((l) => l.words || []);
@@ -287,7 +334,7 @@ export async function checkDocument(buf, { type = 'id', name = '', mime = '', fo
   if (blurry) problems.push('The picture is blurry.');
 
   try {
-    const { text, words } = await ocr(canvas);
+    const { text, words } = await ocr(cropToDocument(canvas));
     const good = words.filter((w) => w.confidence >= 70 && /[A-Za-z0-9]{2,}/.test(w.text));
     result.readableWords = good.length;
     result.mrz = findMrz(text);
@@ -306,6 +353,8 @@ export async function checkDocument(buf, { type = 'id', name = '', mime = '', fo
     const readable = type === 'passport'
       ? (result.mrz.found || good.length >= s.minReadableWords * 2)
       : (!!result.idNumber || result.mrz.found || good.length >= s.minReadableWords);
+    // A copy that can't be read says nothing about whose it is: the name is "unread", not a mismatch
+    if (!readable && result.nameMatch && result.nameMatch.verdict !== 'match') result.nameMatch = { ...result.nameMatch, verdict: 'unread', found: [] };
     if (!readable) {
       problems.push(type === 'passport'
         ? 'The passport’s details can’t be read: the two code lines (letters and <<<) at the bottom of the photo page weren’t found.'

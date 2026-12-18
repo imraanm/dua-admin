@@ -80,6 +80,46 @@ test('files that are not pictures or PDFs can’t be checked; over 10 MB is too 
   assert.equal((await q.checkDocument(Buffer.alloc(11 * 1024 * 1024, 0xff), { name: 'big.jpg' })).verdict, 'poor');
 });
 
+/** A one-page PDF holding a JPEG image that fills a page of pageW × pageH points. */
+function pdfWithJpeg(jpg, w, h, pageW, pageH) {
+  const content = `q ${pageW} 0 0 ${pageH} 0 0 cm /Im1 Do Q`;
+  const objs = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>`,
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+  ];
+  let pdf = Buffer.from('%PDF-1.4\n');
+  const offsets = [];
+  objs.forEach((o, i) => { offsets.push(pdf.length); pdf = Buffer.concat([pdf, Buffer.from(`${i + 1} 0 obj\n${o}\nendobj\n`)]); });
+  offsets.push(pdf.length);
+  pdf = Buffer.concat([pdf, Buffer.from(`5 0 obj\n<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.length} >>\nstream\n`), jpg, Buffer.from('\nendstream\nendobj\n')]);
+  const xref = pdf.length;
+  return Buffer.concat([pdf, Buffer.from(`xref\n0 6\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`)]);
+}
+
+test('an ID card scanned on a full A4 page (600 dpi) is cropped out and read', async () => {
+  const { createCanvas, loadImage } = await import('@napi-rs/canvas');
+  const page = createCanvas(4961, 7016); // A4 at 600 dpi, the card in the top corner as a flatbed scanner leaves it
+  const x = page.getContext('2d');
+  x.fillStyle = '#fbfbfa'; x.fillRect(0, 0, page.width, page.height);
+  const card = await loadImage(sample('id-sharp.jpg'));
+  x.drawImage(card, 150, 150, 900, Math.round(900 * card.height / card.width));
+  const jpg = await page.encode('jpeg', 85);
+  const r = await q.checkDocument(pdfWithJpeg(jpg, page.width, page.height, 595, 842), { type: 'id', name: 'ID SCAN FRONT.pdf', formNumber: '8001015009087', formName: 'Yusuf Testman' });
+  assert.equal(r.verdict, 'good', r.problems.join(' '));
+  assert.equal(r.idNumber, '8001015009087');
+  assert.equal(r.nameMatch.verdict, 'match');
+  assert.equal(r.numberMatch.verdict, 'match');
+});
+
+test('a copy that can’t be read reports the name as unread, not as someone else’s', async () => {
+  const r = await q.checkDocument(sample('id-blank.jpg'), { type: 'id', formName: 'Yusuf Testman', formNumber: '8001015009087' });
+  assert.equal(r.verdict, 'poor');
+  assert.equal(r.nameMatch.verdict, 'unread');
+  assert.equal(r.numberMatch.verdict, 'not_found');
+});
+
 test('a scanned PDF is checked by its first page', async () => {
   // A one-page PDF holding the sharp ID photo as a JPEG image
   const jpg = sample('id-sharp.jpg');
