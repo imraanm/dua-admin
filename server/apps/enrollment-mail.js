@@ -108,27 +108,55 @@ export function htmlToText(html) {
     .trim();
 }
 
+/** Where the element opened at `from` (a <div> or <fieldset>) closes, counting nested ones. */
+function closeOf(src, from, tag) {
+  const re = new RegExp(`<(/?)${tag}\\b[^>]*>`, 'gi');
+  re.lastIndex = from;
+  let depth = 0;
+  let m;
+  while ((m = re.exec(src))) {
+    depth += m[1] ? -1 : 1;
+    if (depth === 0) return { innerEnd: m.index, end: re.lastIndex };
+  }
+  return { innerEnd: src.length, end: src.length };
+}
+
 /**
  * The website's application form (Drupal Webform) mails each answer as
  *   <div id="webform-component-<key>"><label>Label </label> value</div>
- * Reads those in order: [{label, value}], or null when the mail is not in that format. A file answer is the file's name
- * followed by its link on the website.
+ * with repeated groups (previous institutes, report cards, previous students) in numbered fieldsets.
+ * Reads the answers in order: [{label, value}], or null when the mail is not in that format.
+ * - An answer in a numbered group gets the number after its label: "Institute Name (2)".
+ * - A file answer is the file's name followed by its link on the website: "ID.pdf (https://...)".
+ * - A list answer (several options ticked) has one option per line.
  */
 export function readWebform(html) {
   const src = String(html || '');
   if (!/id=["']?webform-component-/i.test(src)) return null;
+  const groups = [];
+  for (const m of src.matchAll(/<fieldset\b[^>]*id=["']?webform-component-([^"'\s>]+)["']?[^>]*>/gi)) {
+    const n = /-(\d+)$/.exec(m[1]);
+    if (n) groups.push({ start: m.index, end: closeOf(src, m.index, 'fieldset').end, n: Number(n[1]) });
+  }
   const out = [];
-  const re = /<div[^>]*id=["']?webform-component-[^"'\s>]+["']?[^>]*>([\s\S]*?)<\/div>/gi;
-  let m;
-  while ((m = re.exec(src))) {
-    const inner = m[1];
+  const seen = new Map();
+  for (const m of src.matchAll(/<div\b[^>]*id=["']?webform-component-[^"'\s>]+["']?[^>]*>/gi)) {
+    const { innerEnd } = closeOf(src, m.index, 'div');
+    const inner = src.slice(m.index + m[0].length, innerEnd);
     const lab = /<label[^>]*>([\s\S]*?)<\/label>/i.exec(inner);
     if (!lab) continue;
-    const label = htmlToText(lab[1]).replace(/\s+/g, ' ').replace(/[\s:*]+$/, '').trim();
-    let rest = inner.slice(lab.index + lab[0].length)
-      .replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, text) => `${htmlToText(text)} (${href})\n`);
-    const value = htmlToText(rest).split('\n').map((l) => l.trim()).filter(Boolean).join('\n');
-    if (label) out.push({ label, value });
+    let label = htmlToText(lab[1]).replace(/\s+/g, ' ').replace(/[\s:*]+$/, '').trim();
+    if (!label) continue;
+    const value = htmlToText(inner.slice(lab.index + lab[0].length)
+      .replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, text) => `${htmlToText(text)} (${href})\n`)
+      .replace(/<\/li>/gi, '\n'))
+      .split('\n').map((l) => l.replace(/^[*•·\-\t ]+/, '').trim()).filter(Boolean).join('\n');
+    const group = groups.filter((g) => g.start < m.index && m.index < g.end).sort((x, y) => y.start - x.start)[0];
+    if (group) label = `${label} (${group.n})`;
+    const count = (seen.get(label) || 0) + 1;
+    seen.set(label, count);
+    if (count > 1) label = `${label} (${count})`;
+    out.push({ label, value });
   }
   return out;
 }

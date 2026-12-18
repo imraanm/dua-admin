@@ -148,7 +148,7 @@ const saveSettings = (s) => db.prepare("INSERT INTO enrollment_settings (key, va
 const SAMPLE_CHECKS = [
   ['Name and surname match the documents', 'The name and surname on the form match those on the uploaded ID or passport copy and the other documents.', 'Applicant name, ID Copy, Passport'],
   ['ID or passport number matches', 'The ID number or passport number on the form matches the uploaded ID or passport copy.', 'ID Number, ID Copy, Passport'],
-  ['Previous academic records verified', 'The previous institute’s report cards or academic records are uploaded and in order.', 'Previous Institute, Previous Institues, Previous Studies'],
+  ['Previous academic records verified', 'The previous institute’s report cards or academic records are uploaded and in order.', 'Previous Studies, Previous Institute, Previous Institues, Institute, Number of Report cards'],
   ['Letter of recommendation verified', 'The letter of recommendation is uploaded and in order.', 'Letter of recommendation'],
 ];
 const docList = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
@@ -193,6 +193,7 @@ const shape = (a, { full = false } = {}) => ({
     arrived: a.arrived_at ? { at: a.arrived_at, by: person(a.arrived_by, a.arrived_by_name) } : null,
     visaDocument: fileInfo(latestFile('visa', a.id)),
     formFields: a.fields ? JSON.parse(a.fields) : null,
+    formFileLinks: a.form_files ? JSON.parse(a.form_files) : {},
     applicationFiles: db.prepare("SELECT * FROM enrollment_files WHERE kind = 'application' AND application_id = ? AND active = 1 ORDER BY id").all(a.id).map(fileInfo),
     mail: a.mail_id ? db.prepare('SELECT id, from_addr, subject, received_at FROM enrollment_inbound_mails WHERE id = ?').get(a.mail_id) : null,
     visa: ['pack_sent', 'arrived'].includes(a.status) ? {
@@ -236,8 +237,26 @@ function saveBuffer(kind, applicationId, name, mime, content, userId = null) {
   fs.mkdirSync(dir, { recursive: true });
   const stored = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${clean}`;
   fs.writeFileSync(path.join(dir, stored), content);
-  db.prepare(`INSERT INTO enrollment_files (kind, application_id, name, mime, size, path, active, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`)
-    .run(kind, applicationId, clean, String(mime || 'application/octet-stream').slice(0, 100), content.length, path.relative(filesDir(), path.join(dir, stored)), userId, now());
+  return { name: clean, id: Number(db.prepare(`INSERT INTO enrollment_files (kind, application_id, name, mime, size, path, active, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`)
+    .run(kind, applicationId, clean, String(mime || 'application/octet-stream').slice(0, 100), content.length, path.relative(filesDir(), path.join(dir, stored)), userId, now()).lastInsertRowid) };
+}
+
+/**
+ * Pairs each file answer on the form ("name (https://link)") with the copy of that file attached to the email, in
+ * order, so two different files with the same name each open their own copy: {link: fileId}.
+ */
+function linkFormFiles(fields, saved) {
+  const unused = [...saved];
+  const links = {};
+  for (const v of Object.values(fields || {})) {
+    for (const line of String(v).split('\n')) {
+      const m = /^(.*) \((https:\/\/[^\s)]+)\)$/.exec(line);
+      if (!m) continue;
+      const i = unused.findIndex((f) => f.name.toLowerCase() === m[1].trim().toLowerCase());
+      if (i >= 0) links[m[2]] = unused.splice(i, 1)[0].id;
+    }
+  }
+  return links;
 }
 
 /**
@@ -254,7 +273,9 @@ function createFromMail(v, mail, attachments, req = null) {
       (reference, applicant_name, email, phone, received_on, status, notes, created_by, created_at, updated_at, source, mail_id, fields)
       VALUES (?, ?, ?, ?, ?, 'awaiting_processing', ?, ?, ?, ?, 'email', ?, ?)`)
       .run(reference, v.name, v.email ?? null, v.phone ?? null, receivedOn, v.notes ?? null, req?.user?.id ?? null, ts, ts, mail.id ?? null, fields).lastInsertRowid);
-    for (const att of attachments) saveBuffer('application', id, att.filename, att.contentType, att.content, req?.user?.id ?? null);
+    const saved = attachments.map((att) => saveBuffer('application', id, att.filename, att.contentType, att.content, req?.user?.id ?? null));
+    const links = linkFormFiles(v.fields, saved);
+    if (Object.keys(links).length) db.prepare('UPDATE enrollment_applications SET form_files = ? WHERE id = ?').run(JSON.stringify(links), id);
     const a = get(id);
     const details = { reference, applicantName: a.applicant_name, receivedOn, via: 'email', subject: mail.subject || null, attachments: attachments.map((x) => x.filename || 'attachment') };
     if (req) audit(req, 'enrollment.create', { targetType: TARGET, targetId: id, targetLabel: label(a), details });
@@ -580,6 +601,7 @@ export default {
     add('source', "TEXT NOT NULL DEFAULT 'manual'"); // manual | email
     add('mail_id', 'INTEGER');
     add('fields', 'TEXT'); // the application form's other details, as written: {label: value}
+    add('form_files', 'TEXT'); // the form's file links paired with the copies attached to the email: {link: fileId}
     db.exec(intake.MAIL_SCHEMA);
     if (!db.prepare('PRAGMA table_info(enrollment_checks)').all().some((c) => c.name === 'documents')) db.exec('ALTER TABLE enrollment_checks ADD COLUMN documents TEXT');
     const ecols = db.prepare('PRAGMA table_info(enrollment_emails)').all().map((c) => c.name);
@@ -594,6 +616,14 @@ export default {
   },
 
   upgrades: [
+    {
+      // The website form lists each previous institute's details and report cards in numbered groups
+      id: 'enrollment-check-documents-institutes',
+      run() {
+        db.prepare("UPDATE enrollment_checks SET documents = ? WHERE label = 'Previous academic records verified' AND documents = 'Previous Institute, Previous Institues, Previous Studies'")
+          .run(SAMPLE_CHECKS[2][2]);
+      },
+    },
     {
       // The real checks show their documents
       id: 'enrollment-check-documents',

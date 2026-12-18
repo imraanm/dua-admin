@@ -43,6 +43,7 @@ const FORM = [
   '',
 ].join('\r\n');
 const WEBFORM = fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'webform-application.eml'), 'utf8');
+const FULL = fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'webform-application-full.eml'), 'utf8');
 const PLAIN = 'From: Someone <someone@example.com>\r\nSubject: Question about fees\r\nMessage-ID: <q-1@example.com>\r\nDate: Mon, 7 Dec 2026 11:00:00 +0200\r\n\r\nHi, how much are the fees?\r\n';
 
 test('reads the applicant and keeps the other form fields as written', async () => {
@@ -74,6 +75,27 @@ test('reads the website enrollment form (Drupal Webform)', async () => {
   assert.ok(!('Email Address' in f) && !('First Name' in f));
 });
 
+test('reads the full website form: numbered groups, lists, addresses and files', async () => {
+  const { simpleParser } = await import('mailparser');
+  const p = await simpleParser(FULL);
+  const r = mail.applicationFromMail({ html: p.html, text: p.text });
+  assert.equal(r.problem, undefined);
+  assert.equal(r.application.name, 'Musa Testman');
+  assert.equal(r.application.email, 'applicant@example.com');
+  assert.equal(r.application.phone, '654654');
+  const f = r.application.fields;
+  assert.equal(f['Course Selection'], 'Hifz\nAalim');
+  assert.equal(f['Arabic Proficiency'], 'Understand\nSpeak\nRead\nWrite');
+  assert.equal(f['Current Residential Physical Address'].split('\n').at(-1), 'South Africa');
+  assert.equal(f['Institute Name (1)'], 'hrhtr');
+  assert.equal(f['Institute Name (2)'], 'gjytj');
+  assert.match(f['Previous Institute Report cards/Academic records (1)'], /Risaalah%20Musawwada_0\.pdf\)$/);
+  assert.match(f['Previous Institute Report cards/Academic records (2)'], /Risaalah%20Musawwada_2\.pdf\)$/);
+  assert.match(f['ID Copy (Front)'], /^ID SCAN FRONT\.pdf \(https:/);
+  assert.equal(f["Medical Practitioner's Report"], undefined); // no file uploaded
+  assert.equal(f['Full Name of Person Liable for Payment of Fees'], 'dwdwqdwq');
+});
+
 test('one-line "Label: value" text works too; a mistyped email falls back to Reply-To', () => {
   const r = mail.applicationFromMail({ text: 'Full name: Sara Moosa\nEmail: sara at example\nMessage: I would like to apply.', replyTo: 'sara@example.com' });
   assert.equal(r.application.name, 'Sara Moosa');
@@ -103,6 +125,7 @@ before(async () => {
       { raw: FORM, internaldate: '07-Dec-2026 10:01:00 +0200' }, // the same mail twice
       { raw: PLAIN, internaldate: '07-Dec-2026 11:00:00 +0200' },
       { raw: WEBFORM, internaldate: '08-Dec-2026 22:03:14 +0200' },
+      { raw: FULL, internaldate: '18-Dec-2026 22:05:13 +0200' },
     ] } },
   });
   await new Promise((r) => imap.listen(IMAP_PORT, r));
@@ -134,7 +157,7 @@ test('the mailbox check logs applications, skips duplicates and lists the rest a
   assert.equal((await call('POST', '/auth/login', { email: 'coordinator@institution.local', password: 'Password123' })).status, 200);
   const r = await call('POST', '/apps/enrollment/inbox/check');
   assert.equal(r.result.ok, true, r.result.error);
-  assert.deepEqual({ a: r.result.applications, n: r.result.attention, d: r.result.duplicates }, { a: 2, n: 1, d: 1 });
+  assert.deepEqual({ a: r.result.applications, n: r.result.attention, d: r.result.duplicates }, { a: 3, n: 1, d: 1 });
 
   const list = await call('GET', '/apps/enrollment?q=Hamza');
   assert.equal(list.applications.length, 1);
@@ -149,20 +172,29 @@ test('the mailbox check logs applications, skips duplicates and lists the rest a
   const file = await fetch(`${BASE}/api/apps/enrollment/files/${a.applicationFiles[0].id}`, { headers: { Cookie: cookie } });
   assert.equal(await file.text(), '%PDF passport');
   assert.ok((await call('GET', '/notifications')).notifications.some((x) => x.type === 'enrollment_received'));
-  const w = await call('GET', '/apps/enrollment?q=Testman');
+  const w = await call('GET', '/apps/enrollment?q=yusuf.testman');
   const wd = await call('GET', `/apps/enrollment/${w.applications[0].id}`);
   const wa = wd.application;
   // Each check lists the form answers and documents to show under it
-  assert.deepEqual(wd.checks.map((c) => c.documents), [['Applicant name', 'ID Copy', 'Passport'], ['ID Number', 'ID Copy', 'Passport'], ['Previous Institute', 'Previous Institues', 'Previous Studies'], ['Letter of recommendation']]);
+  assert.deepEqual(wd.checks.map((c) => c.documents), [['Applicant name', 'ID Copy', 'Passport'], ['ID Number', 'ID Copy', 'Passport'], ['Previous Studies', 'Previous Institute', 'Previous Institues', 'Institute', 'Number of Report cards'], ['Letter of recommendation']]);
   assert.equal(wa.receivedOn, '2026-12-08');
   assert.equal(wa.formFields['Course Selection'], 'Ifta');
   assert.deepEqual(wa.applicationFiles.map((x) => x.name), ['id-copy.png', 'report-card.pdf']);
+
+  // Two report cards with the same file name each open their own copy
+  const full = (await call('GET', `/apps/enrollment/${(await call('GET', '/apps/enrollment?q=Musa')).applications[0].id}`)).application;
+  assert.equal(full.applicationFiles.length, 6);
+  const link = (label) => full.formFileLinks[/\((https:[^)]+)\)$/.exec(full.formFields[label])[1]];
+  const body = async (id) => (await fetch(`${BASE}/api/apps/enrollment/files/${id}`, { headers: { Cookie: cookie } })).text();
+  assert.equal(await body(link('Previous Institute Report cards/Academic records (1)')), '%PDF report one');
+  assert.equal(await body(link('Previous Institute Report cards/Academic records (2)')), '%PDF report two');
+  assert.equal(await body(link('Letter of recommendation')), '%PDF ad01');
 
   // Everything read was moved to Processed
   const c = new ImapFlow({ host: '127.0.0.1', port: IMAP_PORT, secure: false, auth: { user: 'testuser', pass: 'testpass' }, logger: false });
   await c.connect();
   assert.equal((await c.status('INBOX', { messages: true })).messages, 0);
-  assert.equal((await c.status('Processed', { messages: true })).messages, 4);
+  assert.equal((await c.status('Processed', { messages: true })).messages, 5);
   await c.logout();
 });
 

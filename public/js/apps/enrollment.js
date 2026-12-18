@@ -15,11 +15,11 @@ const EMAIL_STATUS = { sent: ['Sent', 'green'], saved: ['Saved, not sent (email 
 const EMAIL_KIND = { failed_validation: 'Failed verification', rejected: 'Rejected', pack: 'Application pack', visa_followup: 'Visa follow-up', arrival: 'Arrival date and visa' };
 // A form answer; a file answer reads "name (https://link)" and becomes a link to the file on the website
 // Opens the copy saved from the email when there is one, otherwise the file on the website.
-const formValue = (v, files = []) => html`${String(v).split('\n').map((line) => {
+const formValue = (v, a) => html`${String(v).split('\n').map((line) => {
   const m = /^(.*) \((https:\/\/[^\s)]+)\)$/.exec(line);
   if (!m) return html`<span class="block">${line}</span>`;
-  const saved = files.find((f) => f.name.toLowerCase() === m[1].trim().toLowerCase());
-  return html`<span class="block">${icon('paperclip', 'size-3.5 inline text-slate-400')} <a href="${saved ? `/api/apps/enrollment/files/${saved.id}` : m[2]}" ${saved ? '' : 'target="_blank" rel="noopener noreferrer"'} class="text-brand-700 hover:underline">${m[1]}</a></span>`;
+  const savedId = a.formFileLinks?.[m[2]] ?? (a.applicationFiles || []).find((f) => f.name.toLowerCase() === m[1].trim().toLowerCase())?.id;
+  return html`<span class="block">${icon('paperclip', 'size-3.5 inline text-slate-400')} <a href="${savedId ? `/api/apps/enrollment/files/${savedId}` : m[2]}" ${savedId ? '' : 'target="_blank" rel="noopener noreferrer"'} class="text-brand-700 hover:underline">${m[1]}</a></span>`;
 })}`;
 /** The form answers a check is about (its `documents` match the start of a form label), shown under the check. */
 function checkAnswers(a, c) {
@@ -30,7 +30,7 @@ function checkAnswers(a, c) {
   for (const [k, v] of Object.entries(a.formFields || {})) if (tokens.some((t) => k.toLowerCase().startsWith(t))) rows.push([k, v]);
   if (!rows.length) return html`<p class="mt-2 text-xs text-slate-400">No matching answers or documents on this application.</p>`;
   return html`<dl class="mt-2 space-y-1.5 rounded-md bg-slate-50 px-3 py-2 text-sm">${rows.map(([k, v]) => html`
-    <div class="sm:flex sm:gap-3"><dt class="shrink-0 text-xs text-slate-500 sm:w-44 sm:pt-0.5">${k}</dt><dd class="min-w-0 break-words text-slate-900">${formValue(v, a.applicationFiles)}</dd></div>`)}</dl>`;
+    <div class="sm:flex sm:gap-3"><dt class="shrink-0 text-xs text-slate-500 sm:w-44 sm:pt-0.5">${k}</dt><dd class="min-w-0 break-words text-slate-900">${formValue(v, a)}</dd></div>`)}</dl>`;
 }
 const fileLink = (f) => html`<a href="/api/apps/enrollment/files/${f.id}" class="text-brand-700 hover:underline">${f.name}</a> <span class="text-xs text-slate-400">${Math.max(1, Math.round(f.size / 1024))} KB</span>`;
 
@@ -307,7 +307,7 @@ async function detailView(el, ctx, id) {
         ${a.source === 'email' || a.formFields || a.applicationFiles.length ? section('From the application email', html`
           ${a.mail ? html`<p class="text-sm text-slate-500">Received ${fmtDateTime(a.mail.received_at)}${a.mail.from_addr ? ` from ${a.mail.from_addr}` : ''}${a.mail.subject ? html` · <span class="text-slate-700">${a.mail.subject}</span>` : ''}</p>` : ''}
           ${a.formFields && Object.keys(a.formFields).length ? html`<dl class="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${Object.entries(a.formFields).map(([k, v]) => html`
-            <div class="${String(v).length > 60 ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${k}</dt><dd class="text-slate-900">${formValue(v, a.applicationFiles)}</dd></div>`)}</dl>` : ''}
+            <div class="${String(v).length > 60 ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${k}</dt><dd class="text-slate-900">${formValue(v, a)}</dd></div>`)}</dl>` : ''}
           ${a.applicationFiles.length ? html`<div class="mt-4"><p class="text-sm text-slate-500">Attachments</p><ul class="mt-1 space-y-1 text-sm">${a.applicationFiles.map((f) => html`<li>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</li>`)}</ul></div>` : ''}`) : ''}
         ${section('1. Verification (Application Coordinator)', verificationBody, canVerify ? 'ring-2 ring-brand-200' : '')}
         ${section('2. Approval (Approver)', decisionBody, canDecide ? 'ring-2 ring-brand-200' : '')}
