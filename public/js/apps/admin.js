@@ -44,6 +44,8 @@ const ACTIONS = {
   'enrollment.visa_document': 'Visa document added',
   'enrollment.applicant_stopped': 'Applicant stopped the follow-up emails',
   'enrollment.arrived': 'Student marked as arrived',
+  'enrollment.document_unclear': 'ID or passport copy is unclear',
+  'enrollment.document_mismatch': 'ID or passport copy may not match the form',
   'enrollment.mail_attention': 'Application email needs attention',
   'enrollment.mail_dismissed': 'Application email dismissed',
   'enrollment.settings': 'Enrollment settings changed',

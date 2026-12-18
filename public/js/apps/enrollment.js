@@ -28,11 +28,64 @@ function checkAnswers(a, c) {
   const rows = [];
   if (tokens.includes('applicant name')) rows.push(['Applicant name', a.applicantName]);
   for (const [k, v] of Object.entries(a.formFields || {})) if (tokens.some((t) => k.toLowerCase().startsWith(t))) rows.push([k, v]);
-  if (!rows.length) return html`<p class="mt-2 text-xs text-slate-400">No matching answers or documents on this application.</p>`;
+  const ocr = ocrNotes(a, tokens.includes('applicant name') ? 'name' : tokens.some((t) => /^(id|passport) number/.test(t)) ? 'number' : null);
+  if (!rows.length) return html`<p class="mt-2 text-xs text-slate-400">No matching answers or documents on this application.</p>${ocr}`;
   return html`<dl class="mt-2 space-y-1.5 rounded-md bg-slate-50 px-3 py-2 text-sm">${rows.map(([k, v]) => html`
-    <div class="sm:flex sm:gap-3"><dt class="shrink-0 text-xs text-slate-500 sm:w-44 sm:pt-0.5">${k}</dt><dd class="min-w-0 break-words text-slate-900">${formValue(v, a)}</dd></div>`)}</dl>`;
+    <div class="sm:flex sm:gap-3"><dt class="shrink-0 text-xs text-slate-500 sm:w-44 sm:pt-0.5">${k}</dt><dd class="min-w-0 break-words text-slate-900">${formValue(v, a)}</dd></div>`)}</dl>${ocr}`;
+}
+
+/** What the app read on the ID and passport copies: does the name (or number) match the form? */
+const NAME_TONE = { match: 'text-emerald-700', partial: 'text-amber-700', mismatch: 'text-rose-700', unread: 'text-slate-500' };
+const NUMBER_TONE = { match: 'text-emerald-700', mismatch: 'text-rose-700', not_found: 'text-amber-700', no_form_number: 'text-slate-500' };
+function ocrNotes(a, kind) {
+  const docs = (a.documentCheck?.documents || []).filter((d) => d.quality && d.quality.verdict !== 'unchecked' && (kind === 'name' ? d.quality.nameMatch : d.quality.numberMatch));
+  if (!kind || !docs.length) return '';
+  const label = (d) => (d.docType === 'passport' ? 'Passport copy' : 'ID copy');
+  const line = (d) => {
+    if (kind === 'name') {
+      const m = d.quality.nameMatch;
+      const text = m.verdict === 'match' ? `the name matches (${m.found.join(' ')})`
+        : m.verdict === 'unread' ? 'no name could be read; check by eye'
+        : `not found on the copy: ${m.missing.join(' ')}${m.found.length ? ` (found: ${m.found.join(' ')})` : ''}; check by eye`;
+      return html`<li class="${NAME_TONE[m.verdict]}">${icon(m.verdict === 'match' ? 'check' : 'alert', 'size-3.5 inline -mt-0.5')} ${label(d)}: ${text}</li>`;
+    }
+    const m = d.quality.numberMatch;
+    const text = m.verdict === 'match' ? `the number matches (${m.form})`
+      : m.verdict === 'mismatch' ? `the copy shows ${m.read}, but the form says ${m.form}`
+      : m.verdict === 'not_found' ? `${m.form} could not be found on the copy; check by eye`
+      : 'there is no number on the form to compare';
+    return html`<li class="${NUMBER_TONE[m.verdict]}">${icon(m.verdict === 'match' ? 'check' : 'alert', 'size-3.5 inline -mt-0.5')} ${label(d)}: ${text}</li>`;
+  };
+  return html`<div class="mt-2 text-xs"><p class="text-slate-500">Read from the copy by the app (OCR):</p><ul class="mt-0.5 space-y-0.5">${docs.map(line)}</ul></div>`;
 }
 const fileLink = (f) => html`<a href="/api/apps/enrollment/files/${f.id}" class="text-brand-700 hover:underline">${f.name}</a> <span class="text-xs text-slate-400">${Math.max(1, Math.round(f.size / 1024))} KB</span>`;
+
+/* ---------- ID and passport copies: clear enough to read? ---------- */
+
+const DOC_LABEL = { id: 'ID copy', passport: 'Passport copy' };
+const VERDICT = { good: ['Clear', 'green'], poor: ['Unclear', 'red'], unchecked: ['Couldn’t check', 'amber'] };
+const qualityBadge = (q) => (q ? badge(...VERDICT[q.verdict]) : badge('Not checked yet', 'gray'));
+function documentQualityBody(a, ctx) {
+  const dc = a.documentCheck;
+  const canAct = ctx.can('enrollment.validate');
+  if (!dc.documents.length) {
+    return html`<p class="text-sm text-slate-500">${dc.running ? 'Checking…' : 'No ID or passport copy was found on this application (files are recognised by a form answer such as “ID Copy” or “Passport”, or a file name with “ID” or “passport” in it).'}</p>`;
+  }
+  return html`
+    ${dc.unclear ? html`<div class="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">${icon('alert', 'size-4 inline -mt-0.5')}
+      ${dc.unclear === 1 ? 'One copy is' : `${dc.unclear} copies are`} blurry or hard to read. Check ${dc.unclear === 1 ? 'it' : 'them'} carefully before verifying.</div>` : ''}
+    ${dc.mismatches ? html`<div class="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">${icon('alert', 'size-4 inline -mt-0.5')}
+      The name or number read from ${dc.mismatches === 1 ? 'one copy' : `${dc.mismatches} copies`} may not match the form. See the verification checks below.</div>` : ''}
+    <ul class="divide-y divide-slate-100">${dc.documents.map((f) => html`
+      <li class="py-2 first:pt-0 last:pb-0 text-sm">
+        <div class="flex flex-wrap items-center gap-2"><span class="font-medium">${DOC_LABEL[f.docType]}</span>${qualityBadge(f.quality)}</div>
+        <div class="mt-0.5">${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</div>
+        ${f.quality?.problems?.length ? html`<ul class="mt-1 list-disc pl-5 text-xs text-rose-700">${f.quality.problems.map((p) => html`<li>${p}</li>`)}</ul>` : ''}
+        ${f.quality && f.quality.verdict !== 'unchecked' ? html`<p class="mt-1 text-xs text-slate-500">${f.quality.width} × ${f.quality.height} px · sharpness ${f.quality.sharpness} · ${f.quality.readableWords ?? '?'} words read${f.quality.mrz?.found ? ` · passport code line found${f.quality.mrz.valid ? ' and valid' : ''}` : ''}${f.quality.idNumber ? ` · ID number ${f.quality.idNumber} read` : ''}${f.quality.numberOnCopy === true ? ' · the number on the form appears on the copy' : f.quality.numberOnCopy === false ? ' · the number on the form couldn’t be found on the copy (check by eye)' : ''}</p>` : ''}
+      </li>`)}</ul>
+    ${canAct ? html`<div class="mt-3 flex flex-wrap gap-2">
+      <button type="button" data-doc-action="check" class="btn btn-ghost">${icon('refresh', 'size-4')} Check again</button></div>` : ''}`;
+}
 
 const localToday = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const status = (a) => statusBadge(a.statusLabel, TONE[a.status]);
@@ -140,13 +193,15 @@ function historyHtml(entries) {
     'enrollment.approved': 'approved the application', 'enrollment.rejected': 'rejected the application',
     'enrollment.pack_sent': 'sent the application pack', 'enrollment.visa': 'updated the visa status', 'enrollment.letter_upload': 'uploaded the ATII letter', 'enrollment.returned': 'declined the application and sent it back to the coordinators',
     'enrollment.visa_document': 'added the visa document', 'enrollment.arrived': 'marked the student as arrived', 'enrollment.applicant_stopped': 'asked to stop the follow-up emails',
+    'enrollment.document_unclear': 'found an unclear ID or passport copy',
+    'enrollment.document_mismatch': 'found that the name or number on an ID or passport copy may not match the form',
   };
   const val = (k, v) => (v == null || v === '' ? html`<span class="text-slate-400">none</span>` : k === 'receivedOn' ? fmtDate(v) : v);
   return html`<ol class="space-y-3">${entries.map((e) => {
     const d = e.details || {};
     return html`
     <li class="flex gap-3">
-      <span class="mt-0.5 grid size-7 shrink-0 place-items-center rounded-full ${/rejected|failed|returned/.test(e.action) ? 'bg-rose-50 text-rose-600' : /verified|approved|letter/.test(e.action) ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-100 text-slate-500'}">${icon(e.action === 'enrollment.create' ? 'plus' : e.action === 'enrollment.update' ? 'pencil' : 'check', 'size-3.5')}</span>
+      <span class="mt-0.5 grid size-7 shrink-0 place-items-center rounded-full ${/rejected|failed|returned|unclear/.test(e.action) ? 'bg-rose-50 text-rose-600' : /verified|approved|letter/.test(e.action) ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-100 text-slate-500'}">${icon(e.action === 'enrollment.create' ? 'plus' : e.action === 'enrollment.update' ? 'pencil' : 'check', 'size-3.5')}</span>
       <div class="min-w-0 flex-1 text-sm text-slate-700">
         <p><span class="font-medium text-slate-900">${e.actor}</span> ${TEXT[e.action] || e.action}
           <time class="ml-1 text-xs whitespace-nowrap text-slate-400" title="${fmtDateTime(e.at)}">${relTime(e.at)}</time></p>
@@ -159,6 +214,7 @@ function historyHtml(entries) {
         ${e.action === 'enrollment.visa' ? html`<p class="mt-0.5 text-xs text-slate-500">${d.status || 'No status'}${d.arrivalDate ? ` · arriving ${fmtDate(d.arrivalDate)}` : ''}${d.followUps ? ` · follow-up emails ${d.followUps}` : ''}</p>` : ''}
         ${e.action === 'enrollment.arrived' && d.date ? html`<p class="mt-0.5 text-xs text-slate-500">Arrived ${fmtDate(d.date)}</p>` : ''}
         ${d.file ? html`<p class="mt-0.5 text-xs text-slate-500">${d.file}</p>` : ''}
+        ${/enrollment\.document_(unclear|mismatch)/.test(e.action) && d.documents?.length ? html`<ul class="mt-0.5 space-y-0.5 text-xs text-slate-500">${d.documents.map((x) => html`<li>${x}</li>`)}</ul>` : ''}
       </div>
     </li>`;
   })}</ol>`;
@@ -309,6 +365,7 @@ async function detailView(el, ctx, id) {
           ${a.formFields && Object.keys(a.formFields).length ? html`<dl class="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${Object.entries(a.formFields).map(([k, v]) => html`
             <div class="${String(v).length > 60 ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${k}</dt><dd class="text-slate-900">${formValue(v, a)}</dd></div>`)}</dl>` : ''}
           ${a.applicationFiles.length ? html`<div class="mt-4"><p class="text-sm text-slate-500">Attachments</p><ul class="mt-1 space-y-1 text-sm">${a.applicationFiles.map((f) => html`<li>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</li>`)}</ul></div>` : ''}`) : ''}
+        ${a.documentCheck && (a.documentCheck.documents.length || a.source === 'email') ? section('ID and passport copies', documentQualityBody(a, ctx), a.documentCheck.unclear ? 'ring-1 ring-rose-200' : '') : ''}
         ${section('1. Verification (Application Coordinator)', verificationBody, canVerify ? 'ring-2 ring-brand-200' : '')}
         ${section('2. Approval (Approver)', decisionBody, canDecide ? 'ring-2 ring-brand-200' : '')}
         ${a.status !== 'rejected' && a.status !== 'failed_validation' ? section('3. ATII letter and application pack (ATII Letter Generator)', letterBody, canLetter ? 'ring-2 ring-brand-200' : '') : ''}
@@ -364,6 +421,13 @@ async function detailView(el, ctx, id) {
     if (await submitting(f, () => api.post(`/apps/enrollment/${id}/decision`, { decision: b.dataset.decide, comment: f.comment.value }))) {
       toast(reject ? 'Rejected; the applicant has been emailed.' : 'Approved and sent to the letter generator.'); reload();
     }
+  });
+
+  on(el, 'click', '[data-doc-action]', async (_e, b) => {
+    b.disabled = true;
+    b.textContent = 'Checking…';
+    try { await api.post(`/apps/enrollment/${id}/documents/check`, {}); toast('Checked again.'); reload(); }
+    catch (err) { toast(err.message, 'error'); b.disabled = false; }
   });
 
   $('#visa-form', el)?.addEventListener('submit', async (e) => {
@@ -464,6 +528,14 @@ async function settingsView(el, ctx) {
             <label class="block"><span class="label">Visa follow-up email every (days)</span><input name="visaFollowUpDays" type="number" min="1" class="input" value="${s.visaFollowUpDays}"></label>
             <label class="block"><span class="label">Institution name in emails</span><input name="institutionName" class="input" value="${s.institutionName}" maxlength="150" placeholder="${ctx.me ? 'DUA Admin' : ''}"></label>
           </div>`)}
+        ${section('ID and passport copies', html`
+          <p class="mb-3 text-sm text-slate-600">ID and passport copies that come with an application are checked for blur, size and readable text. Unclear copies are flagged on the application and coordinators are notified in the app. Applicants are not emailed.</p>
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <label class="block"><span class="label">Smallest photo (pixels, short side)</span><input name="dq.minShortSide" type="number" min="100" class="input" value="${s.documentQuality.minShortSide}"></label>
+            <label class="block"><span class="label">Sharpness needed</span><input name="dq.minSharpness" type="number" min="1" class="input" value="${s.documentQuality.minSharpness}"></label>
+            <label class="block"><span class="label">Readable words needed (ID)</span><input name="dq.minReadableWords" type="number" min="1" class="input" value="${s.documentQuality.minReadableWords}"></label>
+          </div>
+          <p class="mt-2 text-xs text-slate-500">Sharpness: higher asks for sharper photos. Each copy shows its own score, which helps when tuning this. A passport also passes the reading test when the two code lines at the bottom of the photo page can be read.</p>`)}
         ${section('Emails to applicants', html`
           <div class="space-y-6">
             ${emailBlock('failed_validation', 'When an application fails verification', 'Placeholders: {{applicantName}}, {{reference}}, {{failedChecks}}, {{reason}} (the coordinator’s note), {{institution}}.')}
@@ -482,6 +554,7 @@ async function settingsView(el, ctx) {
     const body = {
       reminderAfterHours: f.reminderAfterHours.value, reminderRepeatHours: f.reminderRepeatHours.value, visaFollowUpDays: f.visaFollowUpDays.value,
       institutionName: f.institutionName.value,
+      documentQuality: { minShortSide: f['dq.minShortSide'].value, minSharpness: f['dq.minSharpness'].value, minReadableWords: f['dq.minReadableWords'].value },
       emails: Object.fromEntries(['failed_validation', 'pack', 'visa_followup', 'arrival', 'rejected'].map((k) => [k, { subject: f[`${k}.subject`].value, body: f[`${k}.body`].value }])),
     };
     try { await api.put('/apps/enrollment/settings', body); toast('Settings saved.'); reload(); } catch (err) { toast(err.message, 'error'); }

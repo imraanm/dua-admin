@@ -36,6 +36,7 @@ import { httpError, requirePerm, str, intParam, date, oneOf } from '../middlewar
 import { localDate } from '../time.js';
 import { randomToken } from '../security.js';
 import * as intake from './enrollment-mail.js';
+import * as quality from './enrollment-docquality.js';
 
 export const STATUSES = [
   { key: 'awaiting_processing', label: 'Awaiting processing' },
@@ -130,6 +131,8 @@ Kind regards,
     },
   },
   institutionName: '',
+  // ID and passport copies: how clear they must be to pass the check
+  documentQuality: { ...quality.QUALITY_DEFAULTS },
 };
 
 function getSettings() {
@@ -137,6 +140,7 @@ function getSettings() {
   const saved = row ? JSON.parse(row.value) : {};
   return {
     ...DEFAULT_SETTINGS, ...saved,
+    documentQuality: { ...DEFAULT_SETTINGS.documentQuality, ...(saved.documentQuality || {}) },
     emails: Object.fromEntries(Object.keys(DEFAULT_SETTINGS.emails).map((k) => [k, { ...DEFAULT_SETTINGS.emails[k], ...(saved.emails?.[k] || {}) }])),
   };
 }
@@ -195,6 +199,7 @@ const shape = (a, { full = false } = {}) => ({
     formFields: a.fields ? JSON.parse(a.fields) : null,
     formFileLinks: a.form_files ? JSON.parse(a.form_files) : {},
     applicationFiles: db.prepare("SELECT * FROM enrollment_files WHERE kind = 'application' AND application_id = ? AND active = 1 ORDER BY id").all(a.id).map(fileInfo),
+    documentCheck: documentCheckState(a),
     mail: a.mail_id ? db.prepare('SELECT id, from_addr, subject, received_at FROM enrollment_inbound_mails WHERE id = ?').get(a.mail_id) : null,
     visa: ['pack_sent', 'arrived'].includes(a.status) ? {
       status: a.visa_status, note: a.visa_note, updatedAt: a.visa_updated_at, arrivalDate: a.arrival_date,
@@ -213,7 +218,10 @@ const shape = (a, { full = false } = {}) => ({
 /* ---------- files (application pack documents, ATII letters) ---------- */
 
 const filesDir = () => path.join(config.dataDir, 'files', 'enrollment');
-const fileInfo = (f) => (f ? { id: f.id, name: f.name, size: f.size, at: f.created_at } : null);
+const fileInfo = (f) => (f ? {
+  id: f.id, name: f.name, size: f.size, at: f.created_at,
+  ...(f.doc_type && { docType: f.doc_type, quality: f.quality ? JSON.parse(f.quality) : null }),
+} : null);
 const latestFile = (kind, appId) => db.prepare('SELECT * FROM enrollment_files WHERE kind = ? AND application_id = ? AND active = 1 ORDER BY id DESC LIMIT 1').get(kind, appId);
 const packDocuments = () => db.prepare("SELECT * FROM enrollment_files WHERE kind = 'pack' AND active = 1 ORDER BY id").all();
 
@@ -237,8 +245,9 @@ function saveBuffer(kind, applicationId, name, mime, content, userId = null) {
   fs.mkdirSync(dir, { recursive: true });
   const stored = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${clean}`;
   fs.writeFileSync(path.join(dir, stored), content);
-  return { name: clean, id: Number(db.prepare(`INSERT INTO enrollment_files (kind, application_id, name, mime, size, path, active, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`)
-    .run(kind, applicationId, clean, String(mime || 'application/octet-stream').slice(0, 100), content.length, path.relative(filesDir(), path.join(dir, stored)), userId, now()).lastInsertRowid) };
+  const { lastInsertRowid } = db.prepare(`INSERT INTO enrollment_files (kind, application_id, name, mime, size, path, active, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`)
+    .run(kind, applicationId, clean, String(mime || 'application/octet-stream').slice(0, 100), content.length, path.relative(filesDir(), path.join(dir, stored)), userId, now());
+  return db.prepare('SELECT * FROM enrollment_files WHERE id = ?').get(Number(lastInsertRowid));
 }
 
 /**
@@ -288,7 +297,165 @@ function createFromMail(v, mail, attachments, req = null) {
     return id;
   });
 }
-intake.setApplicationCreator((v, mail, attachments) => createFromMail(v, mail, attachments));
+intake.setApplicationCreator((v, mail, attachments) => {
+  const id = createFromMail(v, mail, attachments);
+  setImmediate(() => checkDocuments(id).catch((err) => console.error('[enrollment] document check failed:', err.message)));
+  return id;
+});
+
+/* ---------- ID and passport copies: are they clear enough? ---------- */
+
+const running = new Map(); // application id → the check in progress
+
+/** Hosts the website's form links to (files on the website are fetched from these only). */
+const documentHosts = () => String(process.env.ENROLLMENT_DOCUMENT_HOSTS ?? 'dua.org.za').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
+const allowedLink = (u) => {
+  try {
+    const url = new URL(u);
+    const host = url.hostname.toLowerCase();
+    return url.protocol === 'https:' && !url.username && !url.port && documentHosts().some((h) => host === h || host.endsWith(`.${h}`)) ? url : null;
+  } catch { return null; }
+};
+
+/** Downloads a file the form links to (an ID or passport copy on the website). null when it can't. */
+async function download(url) {
+  try {
+    const res = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(30_000), headers: { 'User-Agent': 'DUA-Admin document check' } });
+    if (!res.ok || !res.body) return null;
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of res.body) {
+      size += chunk.length;
+      if (size > quality.MAX_BYTES + 1) break; // keep enough to know it's too big
+      chunks.push(chunk);
+    }
+    return { content: Buffer.concat(chunks), mime: res.headers.get('content-type') || 'application/octet-stream' };
+  } catch { return null; }
+}
+
+/**
+ * The application's ID and passport copies: attachments named like one (id-copy.png, passport.pdf) or named in a form
+ * answer labelled like one ("ID Copy", "Passport"). A form answer whose file didn't come with the email is downloaded
+ * from the website and saved on the application.
+ */
+async function identifyDocuments(a) {
+  const files = db.prepare("SELECT * FROM enrollment_files WHERE kind = 'application' AND application_id = ? AND active = 1 ORDER BY id").all(a.id);
+  const fields = a.fields ? JSON.parse(a.fields) : {};
+  const linked = []; // [{type, name, url}]
+  for (const [lbl, value] of Object.entries(fields)) {
+    const type = quality.documentType(lbl);
+    if (!type || /number|\bno\b/i.test(lbl)) continue;
+    for (const line of String(value).split('\n')) {
+      const m = /^(.*) \((https:\/\/[^\s)]+)\)$/.exec(line.trim());
+      if (m) linked.push({ type, name: m[1].trim(), url: m[2] });
+    }
+  }
+  const setType = (f, type) => { if (f.doc_type !== type) db.prepare('UPDATE enrollment_files SET doc_type = ? WHERE id = ?').run(type, f.id); f.doc_type = type; };
+  for (const f of files) {
+    if (f.doc_type) continue;
+    const named = linked.find((l) => l.name.toLowerCase() === f.name.toLowerCase());
+    const type = named?.type || quality.documentType(f.name.replace(/\.[a-z0-9]+$/i, ''));
+    if (type) setType(f, type);
+  }
+  for (const l of linked) {
+    if (files.some((f) => f.doc_type === l.type) || db.prepare('SELECT 1 FROM enrollment_files WHERE application_id = ? AND source_url = ?').get(a.id, l.url)) continue;
+    const url = allowedLink(l.url);
+    if (!url) continue;
+    const got = await download(url);
+    if (!got) continue;
+    const f = saveBuffer('application', a.id, l.name, got.mime, got.content);
+    db.prepare('UPDATE enrollment_files SET source_url = ? WHERE id = ?').run(l.url, f.id);
+    setType(f, l.type);
+    files.push(f);
+  }
+  return db.prepare("SELECT * FROM enrollment_files WHERE kind = 'application' AND application_id = ? AND active = 1 AND doc_type IS NOT NULL ORDER BY id").all(a.id);
+}
+
+/** The ID or passport number the applicant typed on the form, if any. */
+const formNumber = (a, type) => {
+  const fields = a.fields ? JSON.parse(a.fields) : {};
+  // Each copy is compared with its own number only: an ID copy with "ID Number", a passport copy with "Passport Number".
+  const number = (re) => Object.entries(fields).find(([k]) => re.test(k) && /number|\bno\b/i.test(k));
+  const hit = type === 'passport' ? number(/passport/i) : number(/\b(id|identity)\b/i);
+  return hit ? hit[1] : null;
+};
+
+/** Checks one saved file and records the result on it. */
+async function checkFile(a, f) {
+  const settings = getSettings().documentQuality;
+  let content;
+  try { content = fs.readFileSync(path.join(filesDir(), f.path)); } catch { content = null; }
+  const result = await quality.checkDocument(content, { type: f.doc_type, name: f.name, mime: f.mime, formNumber: formNumber(a, f.doc_type), formName: a.applicant_name, settings });
+  db.prepare('UPDATE enrollment_files SET quality = ? WHERE id = ?').run(JSON.stringify(result), f.id);
+  return { ...f, quality: JSON.stringify(result), result };
+}
+
+const unclear = (files) => files.filter((f) => f.result.verdict === 'poor').map((f) => ({ type: f.doc_type, name: f.name, problems: f.result.problems }));
+/** Copies whose name or number differs from the form: [{type, name, problems}] (a copy that couldn't be read isn't one). */
+const mismatched = (files) => files.map((f) => {
+  const r = f.result;
+  const problems = [];
+  if (r.nameMatch && ['partial', 'mismatch'].includes(r.nameMatch.verdict)) problems.push(`Not found on the copy: ${r.nameMatch.missing.join(' ')}.`);
+  if (r.numberMatch?.verdict === 'mismatch') problems.push(`The copy shows ${r.numberMatch.read}; the form says ${r.numberMatch.form}.`);
+  return problems.length ? { type: f.doc_type, name: f.name, problems } : null;
+}).filter(Boolean);
+
+
+/**
+ * Checks the application's ID and passport copies. Unclear ones are flagged on the application, and the coordinators
+ * are told in the app (never the applicant). notify: false only re-checks quietly.
+ */
+export function checkDocuments(id, { notify: tell = true } = {}) {
+  if (running.has(id)) return running.get(id);
+  const job = (async () => {
+    let a = get(id);
+    if (!a) return [];
+    const docs = await identifyDocuments(a);
+    const checked = [];
+    for (const f of docs) checked.push(await checkFile(a, f));
+    a = get(id);
+    const poor = unclear(checked);
+    db.prepare('UPDATE enrollment_applications SET docs_checked_at = ? WHERE id = ?').run(now(), id);
+    if (poor.length) {
+      audit(null, 'enrollment.document_unclear', { actor: { id: null, name: 'Document check', email: 'system' }, targetType: TARGET, targetId: id, targetLabel: label(a),
+        details: { documents: poor.map((d) => `${quality.DOCUMENT_LABEL[d.type]} (${d.name}): ${d.problems.join(' ')}`) } });
+      if (tell) {
+        for (const uid of usersWithPermission('enrollment.validate')) {
+          notify(uid, { type: 'enrollment_documents', title: `${a.applicant_name}: ${poor.length === 1 ? `the ${poor[0].type === 'id' ? 'ID' : 'passport'} copy is` : 'the ID and passport copies are'} blurry or hard to read`,
+            body: 'Check it carefully before verifying.', link: `#/app/enrollment/${id}` });
+        }
+      }
+    }
+    const differ = mismatched(checked);
+    if (differ.length) {
+      audit(null, 'enrollment.document_mismatch', { actor: { id: null, name: 'Document check', email: 'system' }, targetType: TARGET, targetId: id, targetLabel: label(a),
+        details: { documents: differ.map((d) => `${quality.DOCUMENT_LABEL[d.type]} (${d.name}): ${d.problems.join(' ')}`) } });
+      if (tell) {
+        for (const uid of usersWithPermission('enrollment.validate')) {
+          notify(uid, { type: 'enrollment_documents', title: `${a.applicant_name}: the name or number on the ${differ.length === 1 && differ[0].type === 'passport' ? 'passport' : 'ID'} copy may not match the form`,
+            body: differ.flatMap((d) => d.problems).join(' '), link: `#/app/enrollment/${id}` });
+        }
+      }
+    }
+    return checked.map((f) => fileInfo(f));
+  })().finally(() => running.delete(id));
+  running.set(id, job);
+  return job;
+}
+/** Resolves once every document check in progress has finished (tests). */
+export const documentChecksIdle = async () => { while (running.size) await Promise.allSettled([...running.values()]); };
+
+/** For the application page: the ID/passport copies and whether any is unclear. */
+function documentCheckState(a) {
+  const docs = db.prepare("SELECT * FROM enrollment_files WHERE kind = 'application' AND application_id = ? AND active = 1 AND doc_type IS NOT NULL ORDER BY id").all(a.id).map(fileInfo);
+  return {
+    running: running.has(a.id),
+    checkedAt: a.docs_checked_at,
+    documents: docs,
+    unclear: docs.filter((d) => d.quality?.verdict === 'poor').length,
+    mismatches: docs.filter((d) => ['partial', 'mismatch'].includes(d.quality?.nameMatch?.verdict) || d.quality?.numberMatch?.verdict === 'mismatch').length,
+  };
+}
 
 const attachment = (f) => ({ filename: f.name, path: path.join(filesDir(), f.path), contentType: f.mime });
 const upload = express.raw({ type: () => true, limit: '25mb' });
@@ -308,7 +475,6 @@ function nextReference(receivedOn) {
   return `ENR-${year}-${String(last ? Number(last.reference.split('-')[2]) + 1 : 1).padStart(4, '0')}`;
 }
 
-/** Application number, given when an application passes verification. Placeholder format: <prefix>-<year>-<0001>. */
 /** The application number: the year and a number that starts again at 0001 each year, e.g. 2026-0001. */
 function nextApplicationNumber() {
   const stem = `${localDate(new Date()).slice(0, 4)}-`;
@@ -519,6 +685,7 @@ export default {
     enrollment_optout: 'Applicants who stop the visa reminders',
     enrollment_visa: 'Applicants who update their visa status or arrival date',
     enrollment_received: 'New applications received by email, and emails that need attention',
+    enrollment_documents: 'Blurry or unreadable ID and passport copies',
   },
   schema: `
     CREATE TABLE IF NOT EXISTS enrollment_applications (
@@ -606,6 +773,11 @@ export default {
     if (!db.prepare('PRAGMA table_info(enrollment_checks)').all().some((c) => c.name === 'documents')) db.exec('ALTER TABLE enrollment_checks ADD COLUMN documents TEXT');
     const ecols = db.prepare('PRAGMA table_info(enrollment_emails)').all().map((c) => c.name);
     if (!ecols.includes('attachments')) db.exec('ALTER TABLE enrollment_emails ADD COLUMN attachments TEXT');
+    add('docs_checked_at', 'TEXT');           // when the ID / passport copies were last checked for clarity
+    const fcols = db.prepare('PRAGMA table_info(enrollment_files)').all().map((c) => c.name);
+    for (const [col, type] of [['doc_type', 'TEXT'], ['quality', 'TEXT'], ['source_url', 'TEXT']]) {
+      if (!fcols.includes(col)) db.exec(`ALTER TABLE enrollment_files ADD COLUMN ${col} ${type}`); // doc_type: id | passport; quality: the clarity check (JSON)
+    }
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_enrollment_number ON enrollment_applications(application_number)');
     // The first version's placeholder statuses
     db.exec(`UPDATE enrollment_applications SET status = 'awaiting_processing' WHERE status NOT IN (${STATUS_KEYS.map((k) => `'${k}'`).join(',')})`);
@@ -699,6 +871,7 @@ export default {
       const v = readInput(req.body || {}, true);
       const atts = await intake.mailAttachments(m.id);
       const id = createFromMail({ name: v.applicantName, email: v.email, phone: v.phone, notes: v.notes }, { id: m.id, receivedAt: m.received_at, subject: m.subject }, atts, req);
+      setImmediate(() => checkDocuments(id).catch((err) => console.error('[enrollment] document check failed:', err.message)));
       db.prepare("UPDATE enrollment_inbound_mails SET status = 'entered', application_id = ?, decided_by = ?, decided_at = ? WHERE id = ?").run(id, req.user.id, now(), m.id);
       res.status(201).json({ application: shape(get(id), { full: true }) });
     });
@@ -751,6 +924,11 @@ export default {
         reminderRepeatHours: b.reminderRepeatHours !== undefined ? num(b.reminderRepeatHours, 'Repeat every (hours)', 1, 24 * 60) : cur.reminderRepeatHours,
         visaFollowUpDays: b.visaFollowUpDays !== undefined ? num(b.visaFollowUpDays, 'Visa follow-up (days)', 1, 365) : cur.visaFollowUpDays,
         institutionName: b.institutionName !== undefined ? str(b.institutionName, { field: 'Institution name', max: 150 }) || '' : cur.institutionName,
+        documentQuality: b.documentQuality === undefined ? cur.documentQuality : {
+          minShortSide: b.documentQuality.minShortSide !== undefined ? num(b.documentQuality.minShortSide, 'Smallest photo size (pixels)', 100, 5000) : cur.documentQuality.minShortSide,
+          minSharpness: b.documentQuality.minSharpness !== undefined ? num(b.documentQuality.minSharpness, 'Sharpness needed', 1, 1000) : cur.documentQuality.minSharpness,
+          minReadableWords: b.documentQuality.minReadableWords !== undefined ? num(b.documentQuality.minReadableWords, 'Readable words needed', 1, 100) : cur.documentQuality.minReadableWords,
+        },
         emails: Object.fromEntries(Object.keys(DEFAULT_SETTINGS.emails).map((k) => [k, {
           subject: b.emails?.[k]?.subject !== undefined ? str(b.emails[k].subject, { field: 'Subject', max: 200, required: true }) : cur.emails[k].subject,
           body: b.emails?.[k]?.body !== undefined ? str(b.emails[k].body, { field: 'Email text', max: 10000, required: true }) : cur.emails[k].body,
@@ -758,6 +936,7 @@ export default {
       };
       const changes = {};
       for (const k of ['reminderAfterHours', 'reminderRepeatHours', 'visaFollowUpDays', 'institutionName']) if (cur[k] !== next[k]) changes[k] = { from: cur[k], to: next[k] };
+      for (const k of Object.keys(next.documentQuality)) if (cur.documentQuality[k] !== next.documentQuality[k]) changes[`documentQuality.${k}`] = { from: cur.documentQuality[k], to: next.documentQuality[k] };
       for (const k of Object.keys(next.emails)) if (JSON.stringify(cur.emails[k]) !== JSON.stringify(next.emails[k])) changes[`email:${k}`] = { from: '(previous text)', to: '(new text)' };
       saveSettings(next);
       if (Object.keys(changes).length) audit(req, 'enrollment.settings', { targetType: 'enrollment_settings', targetLabel: 'Enrollment settings', details: { changes } });
@@ -902,6 +1081,13 @@ export default {
       } else {
         await emailApplicant(after, 'failed_validation', { reason: note, failedChecks: results.filter((x) => !x.ok).map((x) => x.label) });
       }
+      res.json({ application: shape(get(a.id), { full: true }) });
+    });
+
+    /** Checks the ID and passport copies again (e.g. after changing the settings). */
+    r.post('/:id/documents/check', requirePerm('enrollment.validate'), async (req, res) => {
+      const a = load(req);
+      await checkDocuments(a.id, { notify: false });
       res.json({ application: shape(get(a.id), { full: true }) });
     });
 
