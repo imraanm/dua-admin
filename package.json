@@ -12,7 +12,8 @@
     "dev": "node --disable-warning=ExperimentalWarning --watch-path=server server/index.js --app=dua-admin",
     "build:css": "tailwindcss -i ./src/styles.css -o ./public/css/app.css --minify",
     "watch:css": "tailwindcss -i ./src/styles.css -o ./public/css/app.css --watch",
-    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js",
+    "reset-accounts": "node --disable-warning=ExperimentalWarning scripts/reset-accounts.js"
   },
   "dependencies": {
     "express": "^5.1.0",

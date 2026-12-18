@@ -28,6 +28,9 @@ Open http://localhost:3100 and sign in. (Port 3100, so DUA Admin can run next to
 | Demo | `approver@institution.local` | `Password123` | Approver |
 | Demo | `letters@institution.local` | `Password123` | ATII Letter Generator |
 
+Can't sign in? Stop the app, run `npm run reset-accounts`, and start it again: it resets these four accounts to the
+passwords above and keeps all other data.
+
 Demo users and sample data are only created on the very first run. To start clean, stop the server and
 delete the `data/` folder. Set `SEED_DEMO=false` to skip demo data.
 
