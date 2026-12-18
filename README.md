@@ -24,12 +24,65 @@ Open http://localhost:3100 and sign in. (Port 3100, so DUA Admin can run next to
 | Account | Email | Password | Role |
 |---|---|---|---|
 | Administrator | `admin@institution.local` | `ChangeMe!2026` (you must change it at first sign-in) | Institution Administrator |
-| Demo | `enrollmentadmin@institution.local` | `Password123` | Application Coordinator | Enrollment Applications | Log, edit and verify applications; record visa status and arrival |
+| Demo | `coordinator@institution.local` | `Password123` | Application Coordinator |
+| Demo | `approver@institution.local` | `Password123` | Approver |
+| Demo | `letters@institution.local` | `Password123` | ATII Letter Generator |
+
+Demo users and sample data are only created on the very first run. To start clean, stop the server and
+delete the `data/` folder. Set `SEED_DEMO=false` to skip demo data.
+
+| Command | What it does |
+|---|---|
+| `npm run dev` | Start with auto-restart when server files change |
+| `npm run build:css` | Rebuild `public/css/app.css` with Tailwind (run after changing classes) |
+| `npm run watch:css` | Rebuild CSS on every change while developing |
+| `npm test` | Run the end-to-end API tests on a throwaway database |
+
+## Configuration
+
+Copy `.env.example` to `.env` and adjust. Key settings:
+
+- `PORT`, `APP_URL`: where the app runs (`APP_URL` is used in reset/invite emails).
+- `ADMIN_EMAIL`, `ADMIN_PASSWORD`: first administrator account (first run only).
+- `SMTP_*`: to send real emails. **Without SMTP**, password-reset and invitation emails are written to
+  `data/outbox/` and printed in the server console so you can copy the link.
+- `COOKIE_SECURE=true`: set when serving over HTTPS (required for PWA install on anything other than `localhost`).
+- `TIMEZONE`, `BACKUP_AT`, `BACKUP_KEEP`: the nightly database backup into `data/backups`.
+- `VAPID_*`: optional keys for push notifications. If left out, a key pair is generated once and stored in the database.
+
+## How access works
+
+**Users** have zero or more **roles**. A role grants:
+
+1. **Section access**: which sub-apps appear for the user.
+2. **Permissions**: what the user can do inside each section (e.g. *Log new applications*, *Delete users*).
+
+On top of roles, an administrator can **Grant** or **Revoke** a section for an individual user
+(User → Section access). Effective access is:
+
+```
+sections    = (sections from roles + per-user grants) − per-user revokes
+permissions = permissions from roles, but only for sections the user can reach
+```
+
+Rules that always hold:
+
+- The **Institution Administrator** role has every section and permission and can't be edited or deleted.
+  Institution Administrators can't be locked out by overrides.
+- Only Institution Administrators can assign the Institution Administrator role, manage Institution Administrator
+  accounts, or change access to the Administration section (prevents privilege escalation).
+- The last active Institution Administrator can't be deactivated, deleted or demoted; you can't deactivate or delete yourself.
+- **Inactive users can't use any part of the app.** Every request re-checks the account, so deactivation takes
+  effect on the user's very next click.
+
+### Default roles
+
+| Role | Sections | Permissions |
+|---|---|---|
+| Institution Administrator | All | All |
+| Application Coordinator | Enrollment Applications | Log, edit and verify applications; record visa status and arrival |
 | Approver | Enrollment Applications | Approve or reject verified applications |
 | ATII Letter Generator | Enrollment Applications | Enter the ATII reference, upload the letter, send the pack or send back; record visa status and arrival |
-
-Demo accounts (password `Password123`, change or remove them before going live):
-`coordinator@institution.local`, `approver@institution.local`, `letters@institution.local`.
 
 No default role includes the **Notice Board** or **Staff Directory**: grant them per person
 (Administration → user → Section access), or create a role for them under Administration → Roles.
