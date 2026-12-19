@@ -1044,6 +1044,8 @@ export default {
         db.prepare(`UPDATE enrollment_applications SET ${Object.keys(changes).map((k) => `${FIELDS[k].col} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
           .run(...Object.keys(changes).map((k) => changes[k].to), now(), a.id);
         audit(req, 'enrollment.update', { targetType: TARGET, targetId: a.id, targetLabel: label(get(a.id)), details: { changes } });
+        // A corrected name is compared with the ID and passport copies again.
+        if (changes.applicantName) setImmediate(() => checkDocuments(a.id, { notify: false }).catch((err) => console.error('[enrollment] document check failed:', err.message)));
       }
       res.json({ application: shape(get(a.id), { full: true }) });
     });

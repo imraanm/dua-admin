@@ -58,6 +58,30 @@ function ocrNotes(a, kind) {
   };
   return html`<div class="mt-2 text-xs"><p class="text-slate-500">Read from the copy by the app (OCR):</p><ul class="mt-0.5 space-y-0.5">${docs.map(line)}</ul></div>`;
 }
+/** A short line under a form answer when the app read something different on the ID or passport copy. */
+function fieldCheck(a, kind, docType) {
+  const docs = (a.documentCheck?.documents || []).filter((d) => d.quality && d.quality.verdict !== 'unchecked' && (!docType || d.docType === docType));
+  const label = (d) => (d.docType === 'passport' ? 'passport copy' : 'ID copy');
+  const lines = docs.map((d) => {
+    if (kind === 'name') {
+      const m = d.quality.nameMatch;
+      if (!m) return null;
+      if (m.verdict === 'match') return ['ok', `Matches the name on the ${label(d)}.`];
+      if (m.verdict === 'unread') return ['warn', `The name on the ${label(d)} couldn't be read. Check it by eye.`];
+      return ['bad', `Doesn't match the name on the ${label(d)}${m.found.length ? ` (found only: ${m.found.join(' ')})` : ''}.`];
+    }
+    const m = d.quality.numberMatch;
+    if (!m || m.verdict === 'no_form_number') return null;
+    if (m.verdict === 'match') return ['ok', `Matches the number on the ${label(d)}.`];
+    if (m.verdict === 'not_found') return ['warn', `This number couldn't be found on the ${label(d)}. Check it by eye.`];
+    return ['bad', `Doesn't match the ${label(d)}, which shows ${m.read}.`];
+  }).filter(Boolean);
+  if (!lines.length) return '';
+  const TONE = { ok: 'text-emerald-700', warn: 'text-amber-700', bad: 'text-rose-700' };
+  return html`${lines.map(([t, text]) => html`<p class="mt-1 text-xs ${TONE[t]}">${icon(t === 'ok' ? 'check' : 'alert', 'size-3.5 inline -mt-0.5')} ${text}</p>`)}`;
+}
+/** Which copy a form answer's number belongs to: "ID Number" → id, "Passport Number" → passport. */
+const numberDocType = (label) => (!/number|\bno\b/i.test(label) ? null : /passport/i.test(label) ? 'passport' : /\b(id|identity)\b/i.test(label) ? 'id' : null);
 const fileLink = (f) => html`<a href="/api/apps/enrollment/files/${f.id}" class="text-brand-700 hover:underline">${f.name}</a> <span class="text-xs text-slate-400">${Math.max(1, Math.round(f.size / 1024))} KB</span>`;
 
 /* ---------- ID and passport copies: clear enough to read? ---------- */
@@ -168,7 +192,7 @@ async function listView(el, ctx) {
 
 const detailsForm = (a, disabled = false) => html`
   <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-    <label class="block sm:col-span-2"><span class="label">Applicant name <span class="req">*</span></span><input name="applicantName" class="input" value="${a.applicantName || ''}" required maxlength="150" ${a.id ? '' : 'autofocus'} ${disabled ? 'disabled' : ''}></label>
+    <label class="block sm:col-span-2"><span class="label">Applicant name <span class="req">*</span></span><input name="applicantName" class="input" value="${a.applicantName || ''}" required maxlength="150" ${a.id ? '' : 'autofocus'} ${disabled ? 'disabled' : ''}>${fieldCheck(a, 'name')}</label>
     <label class="block"><span class="label">Email <span class="opt">(needed to email the applicant)</span></span><input name="email" type="email" class="input" value="${a.email || ''}" maxlength="254" ${disabled ? 'disabled' : ''}></label>
     <label class="block"><span class="label">Phone <span class="opt">(optional)</span></span><input name="phone" class="input" value="${a.phone || ''}" maxlength="40" ${disabled ? 'disabled' : ''}></label>
     <div><span class="label">Received on</span><p class="py-2 text-sm text-slate-900">${a.receivedOn ? fmtDate(a.receivedOn) : 'Today (set automatically)'}</p></div>
@@ -354,6 +378,7 @@ async function detailView(el, ctx, id) {
             <div class="flex justify-end"><button class="btn btn-secondary" type="submit">Save details</button></div>
           </form>` : html`
           <dl class="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">
+            ${fieldCheck(a, 'name') ? html`<div class="sm:col-span-2"><dt class="text-slate-500">Applicant name</dt><dd>${a.applicantName}${fieldCheck(a, 'name')}</dd></div>` : ''}
             <div><dt class="text-slate-500">Email</dt><dd>${a.email || '—'}</dd></div>
             <div><dt class="text-slate-500">Phone</dt><dd>${a.phone || '—'}</dd></div>
             <div><dt class="text-slate-500">Received on</dt><dd>${fmtDate(a.receivedOn)}</dd></div>
@@ -364,7 +389,7 @@ async function detailView(el, ctx, id) {
           <div class="mt-5 border-t border-slate-200 pt-5">
           ${a.mail ? html`<p class="text-sm text-slate-500">Received ${fmtDateTime(a.mail.received_at)}${a.mail.from_addr ? ` from ${a.mail.from_addr}` : ''}${a.mail.subject ? html` · <span class="text-slate-700">${a.mail.subject}</span>` : ''}</p>` : ''}
           ${a.formFields && Object.keys(a.formFields).length ? html`<dl class="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${Object.entries(a.formFields).map(([k, v]) => html`
-            <div class="${String(v).length > 60 ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${k}</dt><dd class="text-slate-900">${formValue(v, a)}</dd></div>`)}</dl>` : ''}
+            <div class="${String(v).length > 60 ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${k}</dt><dd class="text-slate-900">${formValue(v, a)}${numberDocType(k) ? fieldCheck(a, 'number', numberDocType(k)) : ''}</dd></div>`)}</dl>` : ''}
           ${a.applicationFiles.length ? html`<div class="mt-4"><p class="text-sm text-slate-500">Attachments</p><ul class="mt-1 space-y-1 text-sm">${a.applicationFiles.map((f) => html`<li>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</li>`)}</ul></div>` : ''}</div>` : ''}`)}
         ${a.documentCheck && (a.documentCheck.documents.length || a.source === 'email') ? section('ID and passport copies', documentQualityBody(a, ctx), a.documentCheck.unclear ? 'ring-1 ring-rose-200' : '') : ''}
         ${section('1. Verification (Application Coordinator)', verificationBody, canVerify ? 'ring-2 ring-brand-200' : '')}
