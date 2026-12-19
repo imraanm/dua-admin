@@ -234,7 +234,11 @@ test('demo workflow users are seeded and see their own work first', async () => 
 test('the coordinator logs an application; it awaits processing with an intake reference', async () => {
   const a = (await coord.post('/apps/enrollment', { applicantName: 'Zainab Ismail', email: 'Zainab@Example.com', receivedOn: '2025-03-04' })).application;
   appId = a.id;
-  assert.equal(a.reference, 'ENR-2025-0001');
+  const today = new Date().toLocaleDateString('en-CA'); // received on is set automatically and can't be chosen
+  assert.equal(a.receivedOn, today);
+  assert.match(a.reference, new RegExp(`^ENR-${today.slice(0, 4)}-\\d{4}$`));
+  const patched = (await coord.patch(`/apps/enrollment/${a.id}`, { receivedOn: '2020-01-01', notes: 'n' })).application;
+  assert.equal(patched.receivedOn, today);
   assert.equal(a.email, 'zainab@example.com');
   assert.equal(a.status, 'awaiting_processing');
   assert.equal(a.applicationNumber, null);

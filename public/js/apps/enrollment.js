@@ -171,7 +171,7 @@ const detailsForm = (a, disabled = false) => html`
     <label class="block sm:col-span-2"><span class="label">Applicant name <span class="req">*</span></span><input name="applicantName" class="input" value="${a.applicantName || ''}" required maxlength="150" ${a.id ? '' : 'autofocus'} ${disabled ? 'disabled' : ''}></label>
     <label class="block"><span class="label">Email <span class="opt">(needed to email the applicant)</span></span><input name="email" type="email" class="input" value="${a.email || ''}" maxlength="254" ${disabled ? 'disabled' : ''}></label>
     <label class="block"><span class="label">Phone <span class="opt">(optional)</span></span><input name="phone" class="input" value="${a.phone || ''}" maxlength="40" ${disabled ? 'disabled' : ''}></label>
-    <label class="block"><span class="label">Received on <span class="req">*</span></span><input name="receivedOn" type="date" class="input" value="${a.receivedOn || new Date().toLocaleDateString('en-CA')}" required ${disabled ? 'disabled' : ''}></label>
+    <div><span class="label">Received on</span><p class="py-2 text-sm text-slate-900">${a.receivedOn ? fmtDate(a.receivedOn) : 'Today (set automatically)'}</p></div>
     <label class="block sm:col-span-2"><span class="label">Notes <span class="opt">(optional)</span></span><textarea name="notes" class="input" rows="3" maxlength="5000" ${disabled ? 'disabled' : ''}>${a.notes || ''}</textarea></label>
   </div>`;
 
@@ -398,7 +398,7 @@ async function detailView(el, ctx, id) {
   $('#details-form', el)?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const f = e.target;
-    const body = Object.fromEntries(['applicantName', 'email', 'phone', 'receivedOn', 'notes'].map((k) => [k, f[k].value]));
+    const body = Object.fromEntries(['applicantName', 'email', 'phone', 'notes'].map((k) => [k, f[k].value]));
     if (await submitting(f, () => api.patch(`/apps/enrollment/${id}`, body))) { toast('Details saved.'); reload(); }
   });
 

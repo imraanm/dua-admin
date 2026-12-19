@@ -630,7 +630,6 @@ function readInput(b, creating) {
     out.email = e ? e.toLowerCase() : null;
   }
   if (b.phone !== undefined) out.phone = str(b.phone, { field: 'Phone', max: 40 });
-  if (b.receivedOn !== undefined) out.receivedOn = date(b.receivedOn, 'Received on');
   if (b.notes !== undefined) out.notes = str(b.notes, { field: 'Notes', max: 5000 });
   return out;
 }
@@ -1017,7 +1016,7 @@ export default {
 
     r.post('/', requirePerm('enrollment.create'), (req, res) => {
       const v = readInput(req.body || {}, true);
-      const receivedOn = v.receivedOn || localDate(new Date());
+      const receivedOn = localDate(new Date()); // the day it is logged; not editable
       const ts = now();
       const id = tx(() => {
         const reference = nextReference(receivedOn);
@@ -1036,7 +1035,6 @@ export default {
       const a = load(req);
       if (a.status !== 'awaiting_processing') throw httpError(409, 'Only applications awaiting processing can be edited.');
       const v = readInput(req.body || {}, false);
-      if ('receivedOn' in v && !v.receivedOn) throw httpError(400, 'Received on is required.');
       const changes = {};
       for (const [k, val] of Object.entries(v)) {
         const col = FIELDS[k].col;
