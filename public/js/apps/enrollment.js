@@ -348,7 +348,7 @@ async function detailView(el, ctx, id) {
       </div>` : ''}
     <div class="grid grid-cols-1 gap-4 lg:grid-cols-3">
       <div class="space-y-4 lg:col-span-2">
-        ${section('Application details', canEdit ? html`
+        ${section('Application details', html`${canEdit ? html`
           <form id="details-form" class="space-y-4" novalidate>${detailsForm(a)}
             <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
             <div class="flex justify-end"><button class="btn btn-secondary" type="submit">Save details</button></div>
@@ -359,12 +359,13 @@ async function detailView(el, ctx, id) {
             <div><dt class="text-slate-500">Received on</dt><dd>${fmtDate(a.receivedOn)}</dd></div>
             <div><dt class="text-slate-500">Logged by</dt><dd>${a.createdBy?.name || 'System'}</dd></div>
             ${a.notes ? html`<div class="sm:col-span-2"><dt class="text-slate-500">Notes</dt><dd class="whitespace-pre-line">${a.notes}</dd></div>` : ''}
-          </dl>`)}
-        ${a.source === 'email' || a.formFields || a.applicationFiles.length ? section('From the application email', html`
+          </dl>`}
+        ${a.source === 'email' || a.formFields || a.applicationFiles.length ? html`
+          <div class="mt-5 border-t border-slate-200 pt-5">
           ${a.mail ? html`<p class="text-sm text-slate-500">Received ${fmtDateTime(a.mail.received_at)}${a.mail.from_addr ? ` from ${a.mail.from_addr}` : ''}${a.mail.subject ? html` · <span class="text-slate-700">${a.mail.subject}</span>` : ''}</p>` : ''}
           ${a.formFields && Object.keys(a.formFields).length ? html`<dl class="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${Object.entries(a.formFields).map(([k, v]) => html`
             <div class="${String(v).length > 60 ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${k}</dt><dd class="text-slate-900">${formValue(v, a)}</dd></div>`)}</dl>` : ''}
-          ${a.applicationFiles.length ? html`<div class="mt-4"><p class="text-sm text-slate-500">Attachments</p><ul class="mt-1 space-y-1 text-sm">${a.applicationFiles.map((f) => html`<li>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</li>`)}</ul></div>` : ''}`) : ''}
+          ${a.applicationFiles.length ? html`<div class="mt-4"><p class="text-sm text-slate-500">Attachments</p><ul class="mt-1 space-y-1 text-sm">${a.applicationFiles.map((f) => html`<li>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</li>`)}</ul></div>` : ''}</div>` : ''}`)}
         ${a.documentCheck && (a.documentCheck.documents.length || a.source === 'email') ? section('ID and passport copies', documentQualityBody(a, ctx), a.documentCheck.unclear ? 'ring-1 ring-rose-200' : '') : ''}
         ${section('1. Verification (Application Coordinator)', verificationBody, canVerify ? 'ring-2 ring-brand-200' : '')}
         ${section('2. Approval (Approver)', decisionBody, canDecide ? 'ring-2 ring-brand-200' : '')}
