@@ -99,8 +99,14 @@ Tracks each application from the moment it arrives until the student arrives.
 
 1. **Awaiting processing.** Application emails are read from the applications mailbox (see below) and logged
    automatically; coordinators can also log one by hand. Each gets an intake reference such as `ENR-2026-0001`.
-2. **Verification.** The coordinator marks every check *fine* or *not fine*. If any is not fine, a note is required,
-   the status becomes *Failed verification* and the applicant is emailed to re-apply. If all are fine, an
+2. **Verification.** The coordinator examines every answer and upload, and marks any that is invalid (with an
+   optional reason). If anything is marked, the status becomes *Awaiting correction* and the applicant is emailed a
+   private link (`/p/enrollment/correct/<token>`) to correct only those answers: retype them, or upload a new file.
+   The link works for 14 days and a reminder goes out after 7 (both are settings). Once they send their
+   corrections, the application returns to *Awaiting processing* with the corrected answers highlighted (the old
+   answers stay in the history) and the ID and passport copies are checked again. If the link expires first, or the
+   coordinator chooses *Fail and ask to re-apply* (for an application that is clearly not genuine), the status
+   becomes *Failed verification* and the applicant is emailed to re-apply. If nothing is marked, an
    application number is generated: the year and a number that restarts each year, e.g. `2026-0001` and the Approvers are notified.
 3. **Approval.** The Approver approves (comment optional) or rejects (reason required; the applicant is emailed).
 4. **ATII letter.** Approved applications go to the ATII Letter Generator, who enters the ATII reference number and

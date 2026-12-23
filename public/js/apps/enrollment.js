@@ -9,10 +9,10 @@ import { api } from '../lib/api.js';
 import { icon } from '../lib/icons.js';
 import { pageHeader, statusBadge, badge, fmtDate, fmtDateTime, relTime, emptyState, confirmDialog, toast, expandNew, errorBox } from '../lib/ui.js';
 
-const TONE = { awaiting_processing: 'amber', awaiting_approval: 'blue', awaiting_letter: 'violet', pack_sent: 'blue', arrived: 'green', rejected: 'red', failed_validation: 'red' };
+const TONE = { awaiting_processing: 'amber', awaiting_correction: 'gray', awaiting_approval: 'blue', awaiting_letter: 'violet', pack_sent: 'blue', arrived: 'green', rejected: 'red', failed_validation: 'red' };
 const FIELD = { applicantName: 'Applicant', email: 'Email', phone: 'Phone', receivedOn: 'Received on', notes: 'Notes' };
 const EMAIL_STATUS = { sent: ['Sent', 'green'], saved: ['Saved, not sent (email not set up)', 'amber'], failed: ['Failed', 'red'], no_address: ['Not sent: no email address', 'amber'] };
-const EMAIL_KIND = { failed_validation: 'Failed verification', rejected: 'Rejected', pack: 'Application pack', visa_followup: 'Visa follow-up', arrival: 'Arrival date and visa' };
+const EMAIL_KIND = { correction_request: 'Correction link', correction_reminder: 'Correction reminder', failed_validation: 'Failed verification', rejected: 'Rejected', pack: 'Application pack', visa_followup: 'Visa follow-up', arrival: 'Arrival date and visa' };
 // A form answer; a file answer reads "name (https://link)" and becomes a link to the file on the website
 // Opens the copy saved from the email when there is one, otherwise the file on the website.
 const formValue = (v, a) => html`${String(v).split('\n').map((line) => {
@@ -260,10 +260,12 @@ function unusual(label, value, a) {
  */
 function answer(label, value, extra = '', wide = false, { a, canVerify = false, raw = value } = {}) {
   const flag = a?.verification?.flags?.find((f) => f.field === label);
+  const fixed = a?.corrections?.fields?.find((f) => f.field === label);
   const hint = a && a.status === 'awaiting_processing' ? unusual(label, raw, a) : null;
   return html`
-  <div class="${wide ? 'sm:col-span-2' : ''} ${flag ? 'rounded-md bg-rose-50 p-2 -m-2' : ''}" data-flag-field="${canVerify ? label : ''}">
-    <dt class="text-slate-500">${label}</dt><dd class="text-slate-900 break-words">${value}${extra}</dd>
+  <div class="${wide ? 'sm:col-span-2' : ''} ${flag ? 'rounded-md bg-rose-50 p-2 -m-2' : fixed ? 'rounded-md bg-amber-50 p-2 -m-2 ring-1 ring-amber-200' : ''}" data-flag-field="${canVerify ? label : ''}">
+    <dt class="text-slate-500">${label}${fixed ? html` <span class="ml-1 text-xs font-medium text-amber-800">${icon('pencil', 'size-3 inline -mt-0.5')} Corrected by the applicant</span>` : ''}</dt><dd class="text-slate-900 break-words">${value}${extra}</dd>
+    ${fixed ? html`<div class="mt-1 text-xs text-slate-600"><span class="text-slate-500">Before${fixed.reason ? ` (marked invalid: ${fixed.reason})` : ''}:</span> ${fixed.before == null || fixed.before === '' ? html`<span class="text-slate-400">none</span>` : html`<span class="line-through decoration-slate-400">${formValue(fixed.before, a)}</span>`}</div>` : ''}
     ${hint ? html`<p class="mt-1 text-xs text-amber-700">${icon('alert', 'size-3.5 inline -mt-0.5')} Looks unusual: ${hint}</p>` : ''}
     ${flag ? html`<p class="mt-1 text-xs text-rose-700">${icon('x', 'size-3.5 inline -mt-0.5')} Marked as invalid${flag.reason ? `: ${flag.reason}` : ''}</p>` : ''}
     ${canVerify ? html`
@@ -362,6 +364,10 @@ function historyHtml(entries) {
     'enrollment.pack_sent': 'sent the application pack', 'enrollment.visa': 'updated the visa status', 'enrollment.letter_upload': 'uploaded the ATII letter', 'enrollment.returned': 'declined the application and sent it back to the coordinators',
     'enrollment.visa_document': 'added the visa document', 'enrollment.arrived': 'marked the student as arrived', 'enrollment.applicant_stopped': 'asked to stop the follow-up emails',
     'enrollment.document_unclear': 'found an unclear ID or passport copy',
+    'enrollment.correction_requested': 'marked answers as invalid and emailed the applicant a link to correct them',
+    'enrollment.corrected': 'corrected their application',
+    'enrollment.correction_expired': 'expired before the applicant corrected it: the application failed verification',
+    'enrollment.correction_cancelled': 'failed the application instead of waiting for corrections, and asked the applicant to re-apply',
     'enrollment.document_mismatch': 'found that the name or number on an ID or passport copy may not match the form',
   };
   const val = (k, v) => (v == null || v === '' ? html`<span class="text-slate-400">none</span>` : k === 'receivedOn' ? fmtDate(v) : v);
@@ -389,7 +395,7 @@ function historyHtml(entries) {
 }
 
 async function detailView(el, ctx, id) {
-  const { application: a, checks, packDocuments, visaStatuses } = await api.get(`/apps/enrollment/${id}`);
+  const { application: a, checks, packDocuments, visaStatuses, correctionDays } = await api.get(`/apps/enrollment/${id}`);
   ctx.setTitle(`${a.applicationNumber || a.reference} · ${a.applicantName}`);
   const reload = () => detailView(el, ctx, id);
   const canEdit = ctx.can('enrollment.edit') && a.status === 'awaiting_processing';
@@ -404,8 +410,16 @@ async function detailView(el, ctx, id) {
       ${checksBlock(a._otherChecks, true)}
       <label class="block"><span class="label">Note <span class="opt">(optional; included in the email to the applicant)</span></span><textarea name="note" class="input" rows="3" maxlength="2000"></textarea></label>
       <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
-      <div class="flex justify-end"><button type="submit" class="btn btn-primary">Submit verification</button></div>
-    </form>` : v ? html`
+      <div class="flex flex-wrap justify-end gap-2">
+        <button type="button" data-reapply class="btn btn-secondary text-rose-700" title="For an application that is clearly not genuine: no correction link is sent">${icon('x', 'size-4')} Fail and ask to re-apply</button>
+        <button type="submit" class="btn btn-primary">Submit verification</button>
+      </div>
+    </form>` : a.correction ? html`
+      <p class="text-sm text-slate-600">${statusBadge('Awaiting correction', 'gray')} <span class="ml-2">${by(v)}</span></p>
+      <p class="mt-2 text-sm text-slate-600">The applicant was emailed a private link to correct the answers marked invalid above. It works until ${fmtDate(a.correction.expiresAt)}${a.correction.remindedAt ? `, and a reminder was sent on ${fmtDate(a.correction.remindedAt)}` : ''}. Once they send their corrections, the application comes back here with the corrected answers highlighted. If the link expires first, it fails verification and they are asked to re-apply.</p>
+      ${checksBlock(a._otherChecks, false)}
+      ${v.note ? html`<blockquote class="mt-3 border-l-2 border-slate-200 pl-3 text-sm whitespace-pre-line text-slate-600">${v.note}</blockquote>` : ''}
+      ${ctx.can('enrollment.validate') ? html`<div class="mt-3 flex justify-end"><button type="button" data-correction-fail class="btn btn-secondary text-rose-700">${icon('x', 'size-4')} Fail now and ask to re-apply</button></div>` : ''}` : v ? html`
       <p class="text-sm text-slate-600">${v.passed ? statusBadge('Passed', 'green') : statusBadge('Failed', 'red')} <span class="ml-2">${by(v)}</span></p>
       ${checksBlock(a._otherChecks, false)}
       ${v.note ? html`<blockquote class="mt-3 border-l-2 border-slate-200 pl-3 text-sm whitespace-pre-line text-slate-600">${v.note}</blockquote>` : ''}`
@@ -514,8 +528,9 @@ async function detailView(el, ctx, id) {
           ${a.mail ? html`<p class="mb-4 text-sm text-slate-500">Received ${fmtDateTime(a.mail.received_at)}${a.mail.from_addr ? ` from ${a.mail.from_addr}` : ''}${a.mail.subject ? html` · <span class="text-slate-700">${a.mail.subject}</span>` : ''}</p>` : ''}
           ${canVerify ? html`<div class="mb-4 rounded-lg border border-brand-200 bg-brand-50/40 p-4">
             <h3 class="text-sm font-semibold text-slate-900">1. Verification (Application Coordinator)</h3>
-            <p class="mt-1 text-sm text-slate-600">${checks.length ? 'Mark each verification point in the cards below as fine or not, and mark' : 'Examine each field and uploaded file below, and mark'} any that is invalid. If anything is marked, the application fails verification and the applicant is emailed to re-apply, with the answers to correct listed. Otherwise it is verified and sent for approval.</p>
+            <p class="mt-1 text-sm text-slate-600">${checks.length ? 'Mark each verification point in the cards below as fine or not, and mark' : 'Examine each field and uploaded file below, and mark'} any that is invalid. If anything is marked, the applicant is emailed a private link to correct only those answers within ${correctionDays} days, and the application comes back here once they have. Otherwise it is verified and sent for approval.</p>
           </div>` : ''}
+          ${a.corrections && a.status === 'awaiting_processing' ? html`<div class="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">${icon('pencil', 'size-4 inline -mt-0.5')} The applicant corrected ${a.corrections.fields.length === 1 ? 'one answer' : `${a.corrections.fields.length} answers`} on ${fmtDateTime(a.corrections.at)}: ${a.corrections.fields.map((f) => f.field).join(', ')}. They are highlighted below. Please verify the application again.</div>` : ''}
           <div class="space-y-4">${detailCards(a, canEdit, { checks, canVerify, ctx })}</div>
           ${canEdit ? html`
           <form id="details-form" class="mt-4 space-y-4 border-t border-slate-200 pt-4" novalidate>${a.locked ? html`
@@ -579,10 +594,30 @@ async function detailView(el, ctx, id) {
     const answers = Object.fromEntries(checks.map((c) => { const v = f[`c${c.id}`].value; return [c.id, v === 'yes' ? true : v === 'no' ? false : null]; }));
     const flags = $$('[data-flag-field].is-flagged', el).map((d) => ({ field: d.dataset.flagField, reason: $('[data-flag-reason]', d).value.trim() }));
     const failing = Object.values(answers).includes(false) || flags.length > 0;
-    if (failing && !(await confirmDialog({ title: 'Fail verification?', message: 'The application will fail verification, and the applicant will be emailed and asked to re-apply.', confirmLabel: 'Fail verification' }))) return;
+    const correcting = flags.length > 0 && !!a.email;
+    if (failing && !(await confirmDialog(correcting
+      ? { title: 'Ask the applicant to correct?', message: `The applicant will be emailed a private link to correct the ${flags.length === 1 ? 'answer' : `${flags.length} answers`} marked invalid. They have ${correctionDays} days.`, confirmLabel: 'Send the correction link' }
+      : { title: 'Fail verification?', message: 'The application will fail verification, and the applicant will be emailed and asked to re-apply.', confirmLabel: 'Fail verification' }))) return;
     if (await submitting(f, () => api.post(`/apps/enrollment/${id}/verify`, { checks: answers, flags, note: f.note.value }))) {
-      toast(failing ? 'Verification failed; the applicant has been emailed.' : 'Verified and sent for approval.'); reload();
+      toast(correcting ? 'The applicant has been emailed a link to correct their answers.' : failing ? 'Verification failed; the applicant has been emailed.' : 'Verified and sent for approval.'); reload();
     }
+  });
+  // For an application that is clearly not genuine: fail it and ask the applicant to re-apply, without a correction link
+  on(el, 'click', '[data-reapply]', async () => {
+    const f = $('#verify-form', el);
+    const answers = Object.fromEntries(checks.map((c) => { const v = f[`c${c.id}`].value; return [c.id, v === 'yes' ? true : v === 'no' ? false : null]; }));
+    const flags = $$('[data-flag-field].is-flagged', el).map((d) => ({ field: d.dataset.flagField, reason: $('[data-flag-reason]', d).value.trim() }));
+    if (!flags.length && !f.note.value.trim() && !Object.values(answers).includes(false)) {
+      const err = $('[data-error]', f); err.textContent = 'Mark the answers that are invalid, or add a note saying why, first.'; err.classList.remove('hidden'); return;
+    }
+    if (!(await confirmDialog({ title: 'Fail and ask to re-apply?', message: 'The application fails verification, and the applicant is emailed to submit a new application. No correction link is sent.', confirmLabel: 'Fail verification' }))) return;
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/verify`, { checks: answers, flags, note: f.note.value, outcome: 'reapply' }))) {
+      toast('Verification failed; the applicant has been emailed to re-apply.'); reload();
+    }
+  });
+  on(el, 'click', '[data-correction-fail]', async () => {
+    if (!(await confirmDialog({ title: 'Fail now and ask to re-apply?', message: 'The correction link stops working, the application fails verification, and the applicant is emailed to submit a new application.', confirmLabel: 'Fail verification' }))) return;
+    try { await api.post(`/apps/enrollment/${id}/correction/fail`, {}); toast('Verification failed; the applicant has been emailed to re-apply.'); reload(); } catch (err) { toast(err.message, 'error'); }
   });
 
   on(el, 'click', '[data-decide]', async (_e, b) => {
@@ -698,6 +733,8 @@ async function settingsView(el, ctx) {
             <label class="block"><span class="label">Remind coordinators after (hours)</span><input name="reminderAfterHours" type="number" min="1" class="input" value="${s.reminderAfterHours}"></label>
             <label class="block"><span class="label">Then remind again every (hours)</span><input name="reminderRepeatHours" type="number" min="1" class="input" value="${s.reminderRepeatHours}"></label>
             <label class="block"><span class="label">Visa follow-up email every (days)</span><input name="visaFollowUpDays" type="number" min="1" class="input" value="${s.visaFollowUpDays}"></label>
+            <label class="block"><span class="label">Days the applicant has to correct</span><input name="correctionDays" type="number" min="1" class="input" value="${s.correctionDays}"></label>
+            <label class="block"><span class="label">Remind the applicant to correct after (days)</span><input name="correctionReminderDays" type="number" min="1" class="input" value="${s.correctionReminderDays}"></label>
             <label class="block"><span class="label">Institution name in emails</span><input name="institutionName" class="input" value="${s.institutionName}" maxlength="150" placeholder="${ctx.me ? 'DUA Admin' : ''}"></label>
           </div>`)}
         ${section('ID and passport copies', html`
@@ -710,7 +747,9 @@ async function settingsView(el, ctx) {
           <p class="mt-2 text-xs text-slate-500">Sharpness: higher asks for sharper photos. Each copy shows its own score, which helps when tuning this. A passport also passes the reading test when the two code lines at the bottom of the photo page can be read.</p>`)}
         ${section('Emails to applicants', html`
           <div class="space-y-6">
-            ${emailBlock('failed_validation', 'When an application fails verification', 'Placeholders: {{applicantName}}, {{reference}}, {{failedChecks}}, {{reason}} (the coordinator’s note), {{institution}}.')}
+            ${emailBlock('correction_request', 'When answers are marked invalid (asks the applicant to correct them)', 'Placeholders: {{applicantName}}, {{failedChecks}} (the answers to correct, with the reasons), {{reason}} (the coordinator’s note), {{correctionLink}} (the applicant’s private link), {{correctBy}} (the date it stops working), {{institution}}.')}
+            ${emailBlock('correction_reminder', 'Reminder to correct', 'Placeholders: {{applicantName}}, {{failedChecks}}, {{correctionLink}}, {{correctBy}}, {{institution}}.')}
+            ${emailBlock('failed_validation', 'When an application fails verification (asked to re-apply, or the correction link expired)', 'Placeholders: {{applicantName}}, {{reference}}, {{failedChecks}}, {{reason}} (the coordinator’s note), {{institution}}.')}
             ${emailBlock('pack', 'The application pack', 'Placeholders: {{applicantName}}, {{applicationNumber}}, {{letterReference}} (ATII reference number), {{institution}}. The pack documents and the ATII letter are attached.')}
             ${emailBlock('visa_followup', 'Visa follow-up (repeats until the applicant answers in full, opts out, or the visa is refused)', 'Placeholders: {{applicantName}}, {{applicationNumber}}, {{packSentOn}}, {{letterReference}}, {{updateLink}} (the applicant’s private link to answer and opt out), {{institution}}.')}
             ${emailBlock('arrival', 'When the visa is granted (asks for the arrival date and a copy of the visa)', 'Placeholders: {{applicantName}}, {{applicationNumber}}, {{updateLink}} (the applicant’s private link), {{institution}}.')}
@@ -725,9 +764,10 @@ async function settingsView(el, ctx) {
     const f = e.target;
     const body = {
       reminderAfterHours: f.reminderAfterHours.value, reminderRepeatHours: f.reminderRepeatHours.value, visaFollowUpDays: f.visaFollowUpDays.value,
+      correctionDays: f.correctionDays.value, correctionReminderDays: f.correctionReminderDays.value,
       institutionName: f.institutionName.value,
       documentQuality: { minShortSide: f['dq.minShortSide'].value, minSharpness: f['dq.minSharpness'].value, minReadableWords: f['dq.minReadableWords'].value },
-      emails: Object.fromEntries(['failed_validation', 'pack', 'visa_followup', 'arrival', 'rejected'].map((k) => [k, { subject: f[`${k}.subject`].value, body: f[`${k}.body`].value }])),
+      emails: Object.fromEntries(['correction_request', 'correction_reminder', 'failed_validation', 'pack', 'visa_followup', 'arrival', 'rejected'].map((k) => [k, { subject: f[`${k}.subject`].value, body: f[`${k}.body`].value }])),
     };
     try { await api.put('/apps/enrollment/settings', body); toast('Settings saved.'); reload(); } catch (err) { toast(err.message, 'error'); }
   });

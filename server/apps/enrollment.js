@@ -4,7 +4,11 @@
  * Workflow (as described so far; see README → Enrollment Applications):
  *
  *   awaiting_processing ──(Application Coordinator verifies the checks)──┬─ all fine ──> awaiting_approval
- *                                                                         └─ any not ──> failed_validation  (applicant emailed: re-apply)
+ *                                                                         ├─ answers marked invalid ──> awaiting_correction
+ *                                                                         │    (the applicant is emailed a private link, valid correctionDays (14), to correct only
+ *                                                                         │    those answers; reminded after correctionReminderDays (7). Corrected → back to
+ *                                                                         │    awaiting_processing with the corrections highlighted. Link expired → failed_validation)
+ *                                                                         └─ "Fail and ask to re-apply" ──> failed_validation  (applicant emailed: re-apply)
  *   awaiting_approval ──(Approver)──┬─ approve (comment optional) ──> awaiting_letter
  *                                   └─ reject  (comment required) ──> rejected  (applicant emailed)
  *   awaiting_letter ──(ATII Letter Generator)──┬─ ATII reference + letter → application pack emailed ──> pack_sent
@@ -41,6 +45,7 @@ import { applicationPdf } from './enrollment-print.js';
 
 export const STATUSES = [
   { key: 'awaiting_processing', label: 'Awaiting processing' },
+  { key: 'awaiting_correction', label: 'Awaiting correction' },
   { key: 'awaiting_approval', label: 'Awaiting approval' },
   { key: 'awaiting_letter', label: 'With letter generator' },
   { key: 'pack_sent', label: 'Application pack sent' },
@@ -65,7 +70,43 @@ export const DEFAULT_SETTINGS = {
   reminderAfterHours: 48,
   reminderRepeatHours: 24,
   visaFollowUpDays: 14,
+  // Answers marked invalid: how long the applicant's link to correct them works, and when they are reminded
+  correctionDays: 14,
+  correctionReminderDays: 7,
   emails: {
+    correction_request: {
+      subject: 'Please correct your application',
+      body: `Dear {{applicantName}},
+
+Thank you for your application to {{institution}}.
+
+Before we can process it, please correct the following:
+{{failedChecks}}
+{{reason}}
+
+Use this private link to correct only these answers. Everything else you sent stays as it is:
+{{correctionLink}}
+
+The link works until {{correctBy}}. If we don't receive your corrections by then, you will need to submit a new application.
+
+Kind regards,
+{{institution}}`,
+    },
+    correction_reminder: {
+      subject: 'Reminder: please correct your application',
+      body: `Dear {{applicantName}},
+
+We are still waiting for the corrections to your application to {{institution}}:
+{{failedChecks}}
+
+Please use this private link to correct them before {{correctBy}}:
+{{correctionLink}}
+
+If we don't receive your corrections by then, you will need to submit a new application.
+
+Kind regards,
+{{institution}}`,
+    },
     failed_validation: {
       subject: 'Your application could not be processed',
       body: `Dear {{applicantName}},
@@ -184,15 +225,18 @@ const shape = (a, { full = false } = {}) => ({
   applicantName: a.applicant_name, email: a.email, phone: a.phone,
   receivedOn: a.received_on, status: a.status, statusLabel: statusLabel(a.status), notes: a.notes,
   createdBy: person(a.created_by, a.created_by_name), createdAt: a.created_at, updatedAt: a.updated_at,
-  waitingSince: a.status === 'awaiting_processing' ? (a.returned_at || a.created_at) : null,
+  waitingSince: a.status === 'awaiting_processing' ? [a.created_at, a.returned_at, a.corrected_at].filter(Boolean).sort().pop() : null,
   visaStatus: a.visa_status, arrivalDate: a.arrival_date,
   returnedReason: a.status === 'awaiting_processing' && a.returned_at ? a.return_reason : null,
   source: a.source || 'manual',
   ...(full && {
     verification: a.verified_at ? {
       by: person(a.verified_by, a.verified_by_name), at: a.verified_at,
-      checks: JSON.parse(a.verification_checks || '[]'), flags: JSON.parse(a.verification_flags || '[]'), note: a.verification_note, passed: a.status !== 'failed_validation',
+      checks: JSON.parse(a.verification_checks || '[]'), flags: JSON.parse(a.verification_flags || '[]'), note: a.verification_note, passed: !['failed_validation', 'awaiting_correction'].includes(a.status),
     } : null,
+    correction: a.status === 'awaiting_correction' ? { requestedAt: a.correction_requested_at, expiresAt: a.correction_expires_at, remindedAt: a.correction_reminded_at } : null,
+    // The answers the applicant corrected last (highlighted until the application is verified again)
+    corrections: a.corrections ? { at: a.corrected_at, fields: JSON.parse(a.corrections) } : null,
     decision: a.decided_at ? {
       by: person(a.decided_by, a.decided_by_name), at: a.decided_at,
       decision: a.status === 'rejected' ? 'rejected' : 'approved', comment: a.decision_comment,
@@ -498,6 +542,8 @@ async function emailApplicant(a, kind, { reason = '', failedChecks = [], attachm
   const vars = {
     applicantName: a.applicant_name, reference: a.reference, applicationNumber: a.application_number || '', letterReference: a.letter_reference || '',
     updateLink: a.followup_token ? `${config.appUrl}/p/enrollment/visa/${a.followup_token}` : '',
+    correctionLink: a.correction_token ? `${config.appUrl}/p/enrollment/correct/${a.correction_token}` : '',
+    correctBy: a.correction_expires_at ? new Date(a.correction_expires_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '',
     arrivalDate: a.arrival_date ? new Date(`${a.arrival_date}T12:00:00`).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '',
     packSentOn: a.letter_at ? new Date(a.letter_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '',
     institution: s.institutionName || config.appName,
@@ -600,7 +646,7 @@ export function runReminders(at = Date.now()) {
   const after = Math.max(1, Number(s.reminderAfterHours) || 48) * 36e5;
   const repeat = Math.max(1, Number(s.reminderRepeatHours) || 24) * 36e5;
   const due = [];
-  for (const a of db.prepare("SELECT id, COALESCE(returned_at, created_at) AS since FROM enrollment_applications WHERE status = 'awaiting_processing'").all()) {
+  for (const a of db.prepare("SELECT id, MAX(created_at, COALESCE(returned_at, ''), COALESCE(corrected_at, '')) AS since FROM enrollment_applications WHERE status = 'awaiting_processing'").all()) {
     const age = at - Date.parse(a.since);
     if (age < after) continue;
     const key = `enrollment.waiting:${a.id}:${Math.floor((age - after) / repeat)}`;
@@ -622,6 +668,95 @@ export function runReminders(at = Date.now()) {
     });
   }
   return people.length;
+}
+
+/* ---------- corrections by the applicant ---------- */
+
+const FILE_LINE = /^(.*) \((https:\/\/[^\s)]+)\)$/;
+const COLUMN_OF = { 'Applicant name': 'applicant_name', Email: 'email', Phone: 'phone' };
+/** A file answer (lines of "name (https://link)"), as opposed to a typed one. */
+const isFileAnswer = (v) => String(v ?? '').split('\n').some((l) => FILE_LINE.test(l.trim()));
+/** An answer without its links: "passport.pdf". */
+const plainAnswer = (v) => (v == null ? null : String(v).split('\n').map((l) => FILE_LINE.exec(l.trim())?.[1] ?? l).join('\n'));
+const answerOf = (a, field) => (COLUMN_OF[field] ? a[COLUMN_OF[field]] : (a.fields ? JSON.parse(a.fields) : {})[field]) ?? null;
+const flagsOf = (a) => JSON.parse(a.verification_flags || '[]');
+/** What the applicant is asked to correct: the checks that weren't fine, then the answers marked invalid. */
+const toCorrect = (a) => [...JSON.parse(a.verification_checks || '[]').filter((x) => !x.ok).map((x) => x.label), ...flagsOf(a).map(flagText)];
+const correctionDays = () => Math.max(1, Number(getSettings().correctionDays) || 14);
+const correctionReminderDays = () => Math.max(1, Number(getSettings().correctionReminderDays) || 7);
+const pendingUploads = (a) => db.prepare("SELECT * FROM enrollment_files WHERE kind = 'correction' AND application_id = ? AND active = 1 ORDER BY id").all(a.id);
+
+/**
+ * The application fails and the applicant is emailed to re-apply: chosen by a coordinator while waiting for the
+ * applicant's corrections, or because the link expired (req null).
+ */
+async function failCorrection(a, { req = null, note = null } = {}) {
+  const ts = now();
+  db.prepare("UPDATE enrollment_applications SET status = 'failed_validation', correction_token = NULL, updated_at = ? WHERE id = ?").run(ts, a.id);
+  db.prepare("UPDATE enrollment_files SET active = 0 WHERE kind = 'correction' AND application_id = ?").run(a.id);
+  const expired = !req;
+  audit(req, expired ? 'enrollment.correction_expired' : 'enrollment.correction_cancelled', {
+    ...(expired && { actor: { id: null, name: 'Correction link', email: 'system' } }), targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { note } });
+  const reason = expired ? `The link to correct your application expired on ${new Date(a.correction_expires_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}, before we received your corrections.` : note || a.verification_note || '';
+  await emailApplicant(get(a.id), 'failed_validation', { reason, failedChecks: toCorrect(a) });
+}
+
+/** Correction links: a reminder after correctionReminderDays, and failing the application once the link expires. Returns {reminded, expired}. */
+export async function runCorrections(at = Date.now()) {
+  let reminded = 0;
+  let expired = 0;
+  for (const a of db.prepare("SELECT * FROM enrollment_applications WHERE status = 'awaiting_correction'").all()) {
+    if (Date.parse(a.correction_expires_at) <= at) { await failCorrection(a); expired++; continue; }
+    if (a.correction_reminded_at || at - Date.parse(a.correction_requested_at) < correctionReminderDays() * 864e5) continue;
+    db.prepare('UPDATE enrollment_applications SET correction_reminded_at = ? WHERE id = ?').run(new Date(at).toISOString(), a.id);
+    await emailApplicant(get(a.id), 'correction_reminder', { failedChecks: toCorrect(a) });
+    reminded++;
+  }
+  return { reminded, expired };
+}
+
+/**
+ * Saves the applicant's corrections: typed answers ({field: text}) and the files uploaded for file answers. The old
+ * answers are kept in the history, and the application goes back to the coordinators with the corrections highlighted.
+ */
+function applyCorrection(a, typed) {
+  const flags = flagsOf(a);
+  const fields = a.fields ? JSON.parse(a.fields) : {};
+  const links = a.form_files ? JSON.parse(a.form_files) : {};
+  const uploads = pendingUploads(a);
+  const cols = {};
+  const corrections = [];
+  const ts = now();
+  for (const { field, reason } of flags) {
+    const before = answerOf(a, field);
+    let after;
+    const file = uploads.filter((f) => f.form_field === field).pop();
+    if (file) {
+      // The new file replaces the old one(s) under this question; the old ones stay in the history
+      const old = [...String(before ?? '').matchAll(/\((https:[^)\s]+)\)/g)].map((m) => links[m[1]]).filter(Boolean);
+      if (old.length) db.prepare(`UPDATE enrollment_files SET active = 0 WHERE id IN (${old.map(() => '?').join(',')})`).run(...old);
+      const url = `https://corrected.invalid/${file.id}`;
+      links[url] = file.id;
+      db.prepare("UPDATE enrollment_files SET kind = 'application' WHERE id = ?").run(file.id);
+      after = `${file.name} (${url})`;
+    } else after = typed[field];
+    if (COLUMN_OF[field]) cols[COLUMN_OF[field]] = after;
+    else fields[field] = after;
+    corrections.push({ field, reason, before, after });
+  }
+  db.prepare("UPDATE enrollment_files SET active = 0 WHERE kind = 'correction' AND application_id = ?").run(a.id);
+  const sets = Object.keys(cols).map((c) => `${c} = ?`);
+  db.prepare(`UPDATE enrollment_applications SET ${[...sets, ''].join(', ')}fields = ?, form_files = ?, status = 'awaiting_processing', corrections = ?, corrected_at = ?,
+      correction_token = NULL, verified_by = NULL, verified_at = NULL, verification_checks = NULL, verification_note = NULL, verification_flags = NULL, updated_at = ? WHERE id = ?`)
+    .run(...Object.values(cols), a.fields ? JSON.stringify(fields) : null, Object.keys(links).length ? JSON.stringify(links) : null, JSON.stringify(corrections), ts, ts, a.id);
+  const after = get(a.id);
+  audit(null, 'enrollment.corrected', { actor: { id: null, name: a.applicant_name, email: a.email || 'applicant' }, targetType: TARGET, targetId: a.id, targetLabel: label(after),
+    details: { changes: Object.fromEntries(corrections.map((c) => [c.field, { from: plainAnswer(c.before), to: plainAnswer(c.after) }])) } });
+  for (const uid of usersWithPermission('enrollment.validate')) {
+    notify(uid, { type: 'enrollment_corrected', title: `${after.applicant_name} corrected their application`, body: corrections.map((c) => c.field).join(', '), link: `#/app/enrollment/${a.id}` });
+  }
+  // A corrected name, number or copy is checked against the copies again
+  setImmediate(() => checkDocuments(a.id).catch((err) => console.error('[enrollment] document check failed:', err.message)));
 }
 
 /* ---------- input ---------- */
@@ -695,6 +830,7 @@ export default {
     enrollment_visa: 'Applicants who update their visa status or arrival date',
     enrollment_received: 'New applications received by email, and emails that need attention',
     enrollment_documents: 'Blurry or unreadable ID and passport copies',
+    enrollment_corrected: 'Applicants who correct their application',
   },
   schema: `
     CREATE TABLE IF NOT EXISTS enrollment_applications (
@@ -783,9 +919,11 @@ export default {
     if (!db.prepare('PRAGMA table_info(enrollment_checks)').all().some((c) => c.name === 'documents')) db.exec('ALTER TABLE enrollment_checks ADD COLUMN documents TEXT');
     const ecols = db.prepare('PRAGMA table_info(enrollment_emails)').all().map((c) => c.name);
     if (!ecols.includes('attachments')) db.exec('ALTER TABLE enrollment_emails ADD COLUMN attachments TEXT');
-    add('docs_checked_at', 'TEXT');           // when the ID / passport copies were last checked for clarity
+    add('docs_checked_at', 'TEXT');
+    // Corrections: the applicant's private link while awaiting correction, and the answers corrected last ([{field, reason, before, after}])
+    for (const c of ['correction_token', 'correction_requested_at', 'correction_expires_at', 'correction_reminded_at', 'corrected_at', 'corrections']) add(c, 'TEXT');           // when the ID / passport copies were last checked for clarity
     const fcols = db.prepare('PRAGMA table_info(enrollment_files)').all().map((c) => c.name);
-    for (const [col, type] of [['doc_type', 'TEXT'], ['quality', 'TEXT'], ['source_url', 'TEXT']]) {
+    for (const [col, type] of [['doc_type', 'TEXT'], ['quality', 'TEXT'], ['source_url', 'TEXT'], ['form_field', 'TEXT']]) {
       if (!fcols.includes(col)) db.exec(`ALTER TABLE enrollment_files ADD COLUMN ${col} ${type}`); // doc_type: id | passport; quality: the clarity check (JSON)
     }
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_enrollment_number ON enrollment_applications(application_number)');
@@ -954,6 +1092,8 @@ export default {
         reminderAfterHours: b.reminderAfterHours !== undefined ? num(b.reminderAfterHours, 'Remind after (hours)', 1, 24 * 60) : cur.reminderAfterHours,
         reminderRepeatHours: b.reminderRepeatHours !== undefined ? num(b.reminderRepeatHours, 'Repeat every (hours)', 1, 24 * 60) : cur.reminderRepeatHours,
         visaFollowUpDays: b.visaFollowUpDays !== undefined ? num(b.visaFollowUpDays, 'Visa follow-up (days)', 1, 365) : cur.visaFollowUpDays,
+        correctionDays: b.correctionDays !== undefined ? num(b.correctionDays, 'Days to correct', 1, 365) : cur.correctionDays,
+        correctionReminderDays: b.correctionReminderDays !== undefined ? num(b.correctionReminderDays, 'Correction reminder (days)', 1, 365) : cur.correctionReminderDays,
         institutionName: b.institutionName !== undefined ? str(b.institutionName, { field: 'Institution name', max: 150 }) || '' : cur.institutionName,
         documentQuality: b.documentQuality === undefined ? cur.documentQuality : {
           minShortSide: b.documentQuality.minShortSide !== undefined ? num(b.documentQuality.minShortSide, 'Smallest photo size (pixels)', 100, 5000) : cur.documentQuality.minShortSide,
@@ -966,7 +1106,7 @@ export default {
         }])),
       };
       const changes = {};
-      for (const k of ['reminderAfterHours', 'reminderRepeatHours', 'visaFollowUpDays', 'institutionName']) if (cur[k] !== next[k]) changes[k] = { from: cur[k], to: next[k] };
+      for (const k of ['reminderAfterHours', 'reminderRepeatHours', 'visaFollowUpDays', 'correctionDays', 'correctionReminderDays', 'institutionName']) if (cur[k] !== next[k]) changes[k] = { from: cur[k], to: next[k] };
       for (const k of Object.keys(next.documentQuality)) if (cur.documentQuality[k] !== next.documentQuality[k]) changes[`documentQuality.${k}`] = { from: cur.documentQuality[k], to: next.documentQuality[k] };
       for (const k of Object.keys(next.emails)) if (JSON.stringify(cur.emails[k]) !== JSON.stringify(next.emails[k])) changes[`email:${k}`] = { from: '(previous text)', to: '(new text)' };
       saveSettings(next);
@@ -1025,13 +1165,13 @@ export default {
 
     r.post('/settings/run-reminders', requirePerm('enrollment.settings'), async (req, res) => {
       const at = req.body?.at ? Date.parse(req.body.at) : Date.now(); // `at` lets the tests look ahead in time
-      res.json({ reminded: runReminders(at), visaFollowUps: await runVisaFollowUps(at) });
+      res.json({ reminded: runReminders(at), visaFollowUps: await runVisaFollowUps(at), corrections: await runCorrections(at) });
     });
 
     /* applications */
     r.get('/:id', (req, res) => {
       const a = load(req);
-      res.json({ visaStatuses: VISA_STATUSES, application: shape(a, { full: true }), packDocuments: packDocuments().map(fileInfo), checks: activeChecks().map(checkShape), statuses: STATUSES });
+      res.json({ visaStatuses: VISA_STATUSES, application: shape(a, { full: true }), packDocuments: packDocuments().map(fileInfo), checks: activeChecks().map(checkShape), statuses: STATUSES, correctionDays: correctionDays() });
     });
 
     /** One PDF of the application's details and all its attachments, to print. */
@@ -1119,12 +1259,20 @@ export default {
       }
       const passed = results.every((x) => x.ok) && !flags.length;
       if (!passed && !note && !flags.length) throw httpError(400, 'Add a note explaining what is missing or incorrect; it is included in the email to the applicant.');
+      // Answers marked invalid are corrected by the applicant through a private link, unless the coordinator asks them to re-apply
+      const reapply = req.body?.outcome === 'reapply';
+      const correction = !passed && !reapply && flags.length > 0 && !!a.email;
+      const status = passed ? 'awaiting_approval' : correction ? 'awaiting_correction' : 'failed_validation';
       const ts = now();
       tx(() => {
         const number = passed ? (a.application_number || nextApplicationNumber()) : a.application_number;
-        db.prepare(`UPDATE enrollment_applications SET status = ?, application_number = ?, verified_by = ?, verified_at = ?, verification_checks = ?, verification_note = ?, verification_flags = ?, updated_at = ? WHERE id = ?`)
-          .run(passed ? 'awaiting_approval' : 'failed_validation', number, req.user.id, ts, JSON.stringify(results), note, flags.length ? JSON.stringify(flags) : null, ts, a.id);
-        audit(req, passed ? 'enrollment.verified' : 'enrollment.verification_failed', { targetType: TARGET, targetId: a.id, targetLabel: label(get(a.id)),
+        db.prepare(`UPDATE enrollment_applications SET status = ?, application_number = ?, verified_by = ?, verified_at = ?, verification_checks = ?, verification_note = ?, verification_flags = ?, corrections = NULL, updated_at = ? WHERE id = ?`)
+          .run(status, number, req.user.id, ts, JSON.stringify(results), note, flags.length ? JSON.stringify(flags) : null, ts, a.id);
+        if (correction) {
+          db.prepare('UPDATE enrollment_applications SET correction_token = ?, correction_requested_at = ?, correction_expires_at = ?, correction_reminded_at = NULL WHERE id = ?')
+            .run(randomToken(), ts, new Date(Date.parse(ts) + correctionDays() * 864e5).toISOString(), a.id);
+        }
+        audit(req, passed ? 'enrollment.verified' : correction ? 'enrollment.correction_requested' : 'enrollment.verification_failed', { targetType: TARGET, targetId: a.id, targetLabel: label(get(a.id)),
           details: { applicationNumber: number, failed: results.filter((x) => !x.ok).map((x) => x.label), ...(flags.length && { notValid: flags.map(flagText) }), note } });
       });
       const after = get(a.id);
@@ -1133,8 +1281,16 @@ export default {
           notify(id, { type: 'enrollment_approval', title: `Application ${after.application_number} (${after.applicant_name}) is waiting for approval`, link: `#/app/enrollment/${a.id}` });
         }
       } else {
-        await emailApplicant(after, 'failed_validation', { reason: note, failedChecks: [...results.filter((x) => !x.ok).map((x) => x.label), ...flags.map(flagText)] });
+        await emailApplicant(after, correction ? 'correction_request' : 'failed_validation', { reason: note, failedChecks: toCorrect(after) });
       }
+      res.json({ application: shape(get(a.id), { full: true }) });
+    });
+
+    /** While waiting for the applicant's corrections: fail the application now and ask them to re-apply instead. */
+    r.post('/:id/correction/fail', requirePerm('enrollment.validate'), async (req, res) => {
+      const a = load(req);
+      if (a.status !== 'awaiting_correction') throw httpError(409, 'This application is not waiting for corrections.');
+      await failCorrection(a, { req, note: str(req.body?.note, { field: 'Note', max: 2000 }) });
       res.json({ application: shape(get(a.id), { full: true }) });
     });
 
@@ -1261,11 +1417,11 @@ export default {
   publicRouter() {
     const r = Router();
     const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    const page = (title, body, script = 'visa-upload.js') => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
       <title>${esc(title)}</title><link rel="stylesheet" href="/css/app.css"><meta name="robots" content="noindex"></head>
       <body class="min-h-dvh bg-slate-50"><main class="mx-auto max-w-lg px-4 py-12"><div class="card p-6">
       <p class="mb-4 text-sm font-semibold text-slate-500">${esc(getSettings().institutionName || config.appName)}</p>${body}</div></main>
-      <script type="module" src="/js/public/visa-upload.js"></script></body></html>`;
+      <script type="module" src="/js/public/${script}"></script></body></html>`;
     const done = (h, p) => page(h, `<h1 class="text-xl font-semibold text-slate-900">${esc(h)}</h1><p class="mt-2 text-sm text-slate-600">${esc(p)}</p>`);
     const gone = done('This link is no longer valid', 'Links in our emails work for a limited time. Please reply to our latest email, or wait for our next one with a new link.');
     /** The application for a link, or null when the link is unknown, expired, or there is nothing left to ask. */
@@ -1365,6 +1521,81 @@ export default {
       }
       res.status(201).json({ ok: true, name: f.name });
     });
+
+    /* Correcting the answers a coordinator marked invalid (link in the correction email) */
+    const findCorrection = (token) => {
+      if (typeof token !== 'string' || token.length < 20) return null;
+      const a = db.prepare("SELECT * FROM enrollment_applications WHERE correction_token = ? AND status = 'awaiting_correction'").get(token);
+      return a && Date.parse(a.correction_expires_at) > Date.now() ? a : null;
+    };
+    const goneCorrection = done('This link is no longer valid', 'The link may have expired, or your corrections were already received. Please reply to our email if you need help.');
+    const showCorrection = (req, res, { values = {}, error = null } = {}) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const a = findCorrection(req.params.token);
+      if (!a) return res.status(404).send(goneCorrection);
+      const uploads = pendingUploads(a);
+      const checks = JSON.parse(a.verification_checks || '[]').filter((x) => !x.ok);
+      const items = flagsOf(a).map(({ field, reason }, i) => {
+        const before = answerOf(a, field);
+        const head = `<h2 class="text-sm font-semibold text-slate-900">${esc(field)}</h2>${reason ? `<p class="mt-1 text-sm text-rose-700">${esc(reason)}</p>` : ''}`;
+        if (isFileAnswer(before)) {
+          const got = uploads.filter((f) => f.form_field === field).pop();
+          return `<section class="rounded-lg border border-slate-200 p-4">${head}
+            <p class="mt-1 text-xs text-slate-500">You sent: ${esc(plainAnswer(before))}</p>
+            <p class="mt-2 text-sm text-emerald-700 ${got ? '' : 'hidden'}" data-upload-done>${got ? `Received: ${esc(got.name)}. Thank you.` : ''}</p>
+            <label class="btn btn-secondary mt-2 cursor-pointer"><span data-upload-label>${got ? 'Upload a different file' : 'Choose a new file to upload'}</span><input type="file" class="sr-only" data-correction-upload="/p/enrollment/correct/${esc(req.params.token)}/file/${i}" accept=".pdf,image/*"></label>
+            <p class="mt-2 hidden text-sm" data-upload-status></p></section>`;
+        }
+        const v = values[`f${i}`] ?? before ?? '';
+        const input = field === 'Email' ? `<input type="email" name="f${i}" class="input mt-2" maxlength="254" value="${esc(v)}" required>`
+          : String(v).length > 60 || String(v).includes('\n') ? `<textarea name="f${i}" rows="4" maxlength="5000" class="input mt-2" required>${esc(v)}</textarea>`
+            : `<input name="f${i}" class="input mt-2" maxlength="500" value="${esc(v)}" required>`;
+        return `<section class="rounded-lg border border-slate-200 p-4">${head}${input}</section>`;
+      });
+      const expires = new Date(a.correction_expires_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+      res.status(error ? 400 : 200).send(page('Correct your application', `
+        <h1 class="text-xl font-semibold text-slate-900">Correct your application</h1>
+        <p class="mt-2 text-sm text-slate-600">${esc(a.applicant_name)}, please correct the answers below and send them by ${esc(expires)}. Everything else you sent stays as it is.</p>
+        ${checks.length || a.verification_note ? `<div class="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">${checks.length ? `<ul class="list-disc pl-5">${checks.map((c) => `<li>${esc(c.label)}</li>`).join('')}</ul>` : ''}${a.verification_note ? `<p class="${checks.length ? 'mt-2 ' : ''}whitespace-pre-line">${esc(a.verification_note)}</p>` : ''}</div>` : ''}
+        ${error ? `<div class="mt-4 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">${esc(error)}</div>` : ''}
+        <form method="post" class="mt-5 space-y-3">
+          ${items.join('')}
+          <button class="btn btn-primary">Send my corrections</button>
+        </form>`, 'correction.js'));
+    };
+    r.get('/correct/:token', (req, res) => showCorrection(req, res));
+    r.post('/correct/:token', (req, res) => {
+      const a = findCorrection(req.params.token);
+      if (!a) return res.status(404).send(goneCorrection);
+      const uploads = pendingUploads(a);
+      const typed = {};
+      const values = {};
+      const missing = [];
+      for (const [i, { field }] of flagsOf(a).entries()) {
+        if (isFileAnswer(answerOf(a, field))) { if (!uploads.some((f) => f.form_field === field)) missing.push(field); continue; }
+        const v = String(req.body?.[`f${i}`] ?? '').replace(/\r\n/g, '\n').trim().slice(0, 5000);
+        values[`f${i}`] = v;
+        if (!v) { missing.push(field); continue; }
+        if (field === 'Email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) return showCorrection(req, res, { values, error: 'Please enter a valid email address.' });
+        typed[field] = field === 'Email' ? v.toLowerCase() : field === 'Applicant name' ? v.slice(0, 150) : v;
+      }
+      if (missing.length) return showCorrection(req, res, { values, error: `Please answer: ${missing.join(', ')}.` });
+      tx(() => applyCorrection(a, typed));
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(done('Thank you, we have received your corrections', 'We will check your application again and let you know.'));
+    });
+    // A new file for a file answer (raw body, name in ?name=), from the page above
+    r.post('/correct/:token/file/:i', express.raw({ type: () => true, limit: '15mb' }), (req, res) => {
+      const a = findCorrection(req.params.token);
+      const flag = a && flagsOf(a)[Number(req.params.i)];
+      if (!flag || !isFileAnswer(answerOf(a, flag.field))) return res.status(404).json({ error: 'This link is no longer valid.' });
+      if (!/\.(pdf|jpe?g|png|heic|heif|webp)$/i.test(String(req.query.name || ''))) return res.status(400).json({ error: 'Please upload a PDF or a photo (JPG, PNG or HEIC).' });
+      let f;
+      try { f = saveUpload(req, 'correction', a.id); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
+      db.prepare("UPDATE enrollment_files SET active = 0 WHERE kind = 'correction' AND application_id = ? AND form_field = ?").run(a.id, flag.field);
+      db.prepare('UPDATE enrollment_files SET form_field = ?, active = 1 WHERE id = ?').run(flag.field, f.id);
+      res.status(201).json({ ok: true, name: f.name });
+    });
     return r;
   },
 
@@ -1381,10 +1612,10 @@ export default {
     registerJob({
       key: 'enrollment.reminders',
       name: 'Enrollment reminders',
-      description: 'Reminds Application Coordinators about applications awaiting processing too long, and sends visa follow-up emails.',
+      description: 'Reminds Application Coordinators about applications awaiting processing too long, sends visa follow-up emails, and reminds applicants to correct their application (failing it once the link expires).',
       everyMinutes: 30,
-      run: async () => ({ reminded: runReminders(), visaFollowUps: await runVisaFollowUps() }),
-      summarize: (s) => `${s.reminded} coordinator(s) reminded, ${s.visaFollowUps} visa follow-up email(s)`,
+      run: async () => ({ reminded: runReminders(), visaFollowUps: await runVisaFollowUps(), corrections: await runCorrections() }),
+      summarize: (s) => `${s.reminded} coordinator(s) reminded, ${s.visaFollowUps} visa follow-up email(s), ${s.corrections.reminded} correction reminder(s), ${s.corrections.expired} correction link(s) expired`,
     });
   },
 

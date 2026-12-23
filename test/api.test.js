@@ -225,7 +225,7 @@ test('demo workflow users are seeded and see their own work first', async () => 
   assert.equal((await lettersUser.login('letters@institution.local', 'Password123')).status, 200);
   const r = await coord.get('/apps/enrollment');
   assert.ok(r.applications.length >= 4);
-  assert.deepEqual(r.statuses.map((s) => s.key), ['awaiting_processing', 'awaiting_approval', 'awaiting_letter', 'pack_sent', 'arrived', 'rejected', 'failed_validation']);
+  assert.deepEqual(r.statuses.map((s) => s.key), ['awaiting_processing', 'awaiting_correction', 'awaiting_approval', 'awaiting_letter', 'pack_sent', 'arrived', 'rejected', 'failed_validation']);
   assert.equal(r.counts.awaiting_approval, 1);
   assert.equal((await coord.get('/apps/notices')).status, 200); // individual grant
   assert.equal((await coord.get('/apps/enrollment/settings')).status, 403); // settings are for administrators

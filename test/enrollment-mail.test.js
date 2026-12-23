@@ -290,17 +290,86 @@ test('one PDF holds the application’s details and every attachment, ready to p
   assert.equal((await fetch(`${BASE}/api/apps/enrollment/${w.id}/print.pdf`)).status, 401);
 });
 
-test('answers marked as not valid fail verification and are listed in the email to the applicant', async () => {
+const page = (p, form) => fetch(BASE + p, form ? { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form) } : {});
+
+test('answers marked invalid: the applicant corrects them through a private link, and the application comes back', async () => {
   const { applications: [w] } = await call('GET', '/apps/enrollment?q=yusuf.testman');
-  const { checks } = await call('GET', `/apps/enrollment/${w.id}`);
+  const { checks, application: before } = await call('GET', `/apps/enrollment/${w.id}`);
   const all = Object.fromEntries(checks.map((c) => [c.id, true]));
   assert.equal(checks.length, 0);
+  const fileField = Object.entries(before.formFields).find(([, v]) => /\(https:\/\//.test(v))?.[0];
+  assert.ok(fileField, 'the form has a file answer');
   assert.equal((await call('POST', `/apps/enrollment/${w.id}/verify`, { checks: all, flags: [{ field: 'Made-up field' }] })).status, 400);
-  const r = await call('POST', `/apps/enrollment/${w.id}/verify`, { checks: all, flags: [{ field: 'Nationality', reason: 'Not a country' }, { field: 'Applicant name' }] });
-  assert.equal(r.application.status, 'failed_validation');
-  assert.deepEqual(r.application.verification.flags, [{ field: 'Nationality', reason: 'Not a country' }, { field: 'Applicant name', reason: null }]);
-  const mailBody = r.application.emails.find((m) => m.kind === 'failed_validation').body;
+  const r = await call('POST', `/apps/enrollment/${w.id}/verify`, { checks: all, flags: [{ field: 'Nationality', reason: 'Not a country' }, { field: 'Applicant name' }, { field: fileField, reason: 'Unreadable' }] });
+  assert.equal(r.application.status, 'awaiting_correction');
+  assert.equal(r.application.verification.passed, false);
+  assert.ok(r.application.correction.expiresAt > new Date(Date.now() + 13 * 864e5).toISOString());
+  const mailBody = r.application.emails.find((m) => m.kind === 'correction_request').body;
   assert.match(mailBody, /- Nationality: Not a country\n- Applicant name is invalid/);
+  const link = mailBody.match(/\/p\/enrollment\/correct\/[A-Za-z0-9_-]+/)[0];
+
+  // The page asks for the marked answers only
+  const html = await (await page(link)).text();
+  assert.match(html, /Correct your application/);
+  assert.match(html, /Not a country/);
+  assert.doesNotMatch(html, /Email Address/);
+  // Every answer is needed, including a new file for the file answer
+  const missing = await page(link, { f0: 'South Africa', f1: 'Yusuf Testman' });
+  assert.equal(missing.status, 400);
+  assert.match(await missing.text(), new RegExp(`Please answer: ${fileField.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}`));
+  assert.equal((await fetch(`${BASE}${link}/file/2?name=virus.exe`, { method: 'POST', body: 'x' })).status, 400);
+  assert.equal((await fetch(`${BASE}${link}/file/0?name=a.pdf`, { method: 'POST', body: 'x' })).status, 404); // not a file answer
+  const up = await fetch(`${BASE}${link}/file/2?name=new-copy.pdf`, { method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: '%PDF new copy' });
+  assert.equal(up.status, 201);
+  const ok = await page(link, { f0: 'South Africa', f1: 'Yusuf Testman' });
+  assert.equal(ok.status, 200);
+  assert.match(await ok.text(), /received your corrections/);
+  assert.equal((await page(link)).status, 404); // the link is used up
+
+  const a = (await call('GET', `/apps/enrollment/${w.id}`)).application;
+  assert.equal(a.status, 'awaiting_processing');
+  assert.equal(a.verification, null);
+  assert.equal(a.formFields.Nationality, 'South Africa');
+  assert.match(a.formFields[fileField], /^new-copy\.pdf \(https:/);
+  assert.deepEqual(a.corrections.fields.map((f) => f.field), ['Nationality', 'Applicant name', fileField]);
+  assert.equal(a.corrections.fields[0].before, before.formFields.Nationality);
+  const newFile = a.applicationFiles.find((f) => f.name === 'new-copy.pdf');
+  assert.ok(newFile);
+  const oldCopies = [...before.formFields[fileField].matchAll(/\((https:[^)\s]+)\)/g)].filter((m) => before.formFileLinks[m[1]]).length;
+  assert.equal(a.applicationFiles.length, before.applicationFiles.length - oldCopies + 1); // the new file replaces the old copy (if the email had one)
+  assert.equal(await (await fetch(`${BASE}/api/apps/enrollment/files/${newFile.id}`, { headers: { Cookie: cookie } })).text(), '%PDF new copy');
+  const { entries } = await call('GET', `/apps/enrollment/${w.id}/history`);
+  const corrected = entries.find((e) => e.action === 'enrollment.corrected');
+  assert.deepEqual(corrected.details.changes.Nationality, { from: before.formFields.Nationality, to: 'South Africa' });
+
+  // Verified again: this time the coordinator asks to re-apply instead (no link)
+  const f = await call('POST', `/apps/enrollment/${w.id}/verify`, { checks: all, flags: [{ field: 'Nationality' }], outcome: 'reapply' });
+  assert.equal(f.application.status, 'failed_validation');
+  assert.equal(f.application.corrections, null);
+  assert.match(f.application.emails[0].body, /submit a new application/);
+});
+
+test('the applicant is reminded to correct after 7 days; after 14 the link expires and the application fails', async () => {
+  const { applications: [h] } = await call('GET', '/apps/enrollment?q=Hamza');
+  const r = await call('POST', `/apps/enrollment/${h.id}/verify`, { checks: {}, flags: [{ field: 'Phone', reason: 'Too short' }] });
+  assert.equal(r.application.status, 'awaiting_correction');
+  const link = r.application.emails[0].body.match(/\/p\/enrollment\/correct\/[A-Za-z0-9_-]+/)[0];
+  const coordinator = cookie;
+  assert.equal((await call('POST', '/auth/login', { email: 'admin@institution.local', password: 'ChangeMe!2026' })).status, 200);
+  assert.equal((await call('POST', '/auth/change-password', { currentPassword: 'ChangeMe!2026', newPassword: 'AdminPass123' })).status, 200);
+  const run = (days) => call('POST', '/apps/enrollment/settings/run-reminders', { at: new Date(Date.now() + days * 864e5).toISOString() });
+  const r6 = await run(6);
+  assert.deepEqual(r6.corrections, { reminded: 0, expired: 0 }, JSON.stringify(r6));
+  assert.deepEqual((await run(8)).corrections, { reminded: 1, expired: 0 });
+  assert.deepEqual((await run(9)).corrections, { reminded: 0, expired: 0 }); // one reminder
+  assert.equal((await page(link)).status, 200);
+  assert.deepEqual((await run(15)).corrections, { reminded: 0, expired: 1 });
+  cookie = coordinator;
+  const a = (await call('GET', `/apps/enrollment/${h.id}`)).application;
+  assert.equal(a.status, 'failed_validation');
+  assert.deepEqual(a.emails.map((m) => m.kind), ['failed_validation', 'correction_reminder', 'correction_request']);
+  assert.match(a.emails[0].body, /expired/);
+  assert.equal((await page(link)).status, 404);
 });
 
 test('with nothing marked as not valid, verifying passes without any checks', async () => {
