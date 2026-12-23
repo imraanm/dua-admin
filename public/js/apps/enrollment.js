@@ -22,42 +22,6 @@ const formValue = (v, a) => html`${String(v).split('\n').map((line) => {
   return html`<span class="block">${icon('paperclip', 'size-3.5 inline text-slate-400')} <a href="${savedId ? `/api/apps/enrollment/files/${savedId}` : m[2]}" ${savedId ? '' : 'target="_blank" rel="noopener noreferrer"'} class="text-brand-700 hover:underline">${m[1]}</a></span>`;
 })}`;
 /** The form answers a check is about (its `documents` match the start of a form label), shown under the check. */
-function checkAnswers(a, c) {
-  const tokens = (c.documents || []).map((t) => t.toLowerCase());
-  if (!tokens.length) return '';
-  const rows = [];
-  if (tokens.includes('applicant name')) rows.push(['Applicant name', a.applicantName]);
-  for (const [k, v] of Object.entries(a.formFields || {})) if (tokens.some((t) => k.toLowerCase().startsWith(t))) rows.push([k, v]);
-  const ocr = ocrNotes(a, tokens.includes('applicant name') ? 'name' : tokens.some((t) => /^(id|passport) number/.test(t)) ? 'number' : null);
-  if (!rows.length) return html`<p class="mt-2 text-xs text-slate-400">No matching answers or documents on this application.</p>${ocr}`;
-  return html`<dl class="mt-2 space-y-1.5 rounded-md bg-slate-50 px-3 py-2 text-sm">${rows.map(([k, v]) => html`
-    <div class="sm:flex sm:gap-3"><dt class="shrink-0 text-xs text-slate-500 sm:w-44 sm:pt-0.5">${k}</dt><dd class="min-w-0 break-words text-slate-900">${formValue(v, a)}</dd></div>`)}</dl>${ocr}`;
-}
-
-/** What the app read on the ID and passport copies: does the name (or number) match the form? */
-const NAME_TONE = { match: 'text-emerald-700', partial: 'text-amber-700', mismatch: 'text-rose-700', unread: 'text-slate-500' };
-const NUMBER_TONE = { match: 'text-emerald-700', mismatch: 'text-rose-700', not_found: 'text-amber-700', no_form_number: 'text-slate-500' };
-function ocrNotes(a, kind) {
-  const docs = (a.documentCheck?.documents || []).filter((d) => d.quality && d.quality.verdict !== 'unchecked' && (kind === 'name' ? d.quality.nameMatch : d.quality.numberMatch));
-  if (!kind || !docs.length) return '';
-  const label = (d) => (d.docType === 'passport' ? 'Passport copy' : 'ID copy');
-  const line = (d) => {
-    if (kind === 'name') {
-      const m = d.quality.nameMatch;
-      const text = m.verdict === 'match' ? `the name matches (${m.found.join(' ')})`
-        : m.verdict === 'unread' ? 'no name could be read; check by eye'
-        : `not found on the copy: ${m.missing.join(' ')}${m.found.length ? ` (found: ${m.found.join(' ')})` : ''}; check by eye`;
-      return html`<li class="${NAME_TONE[m.verdict]}">${icon(m.verdict === 'match' ? 'check' : 'alert', 'size-3.5 inline -mt-0.5')} ${label(d)}: ${text}</li>`;
-    }
-    const m = d.quality.numberMatch;
-    const text = m.verdict === 'match' ? `the number matches (${m.form})`
-      : m.verdict === 'mismatch' ? `the copy shows ${m.read}, but the form says ${m.form}`
-      : m.verdict === 'not_found' ? `${m.form} could not be found on the copy; check by eye`
-      : 'there is no number on the form to compare';
-    return html`<li class="${NUMBER_TONE[m.verdict]}">${icon(m.verdict === 'match' ? 'check' : 'alert', 'size-3.5 inline -mt-0.5')} ${label(d)}: ${text}</li>`;
-  };
-  return html`<div class="mt-2 text-xs"><p class="text-slate-500">Read from the copy by the app (OCR):</p><ul class="mt-0.5 space-y-0.5">${docs.map(line)}</ul></div>`;
-}
 /** A short line under a form answer when the app read something different on the ID or passport copy. */
 function fieldCheck(a, kind, docType) {
   const docs = (a.documentCheck?.documents || []).filter((d) => d.quality && d.quality.verdict !== 'unchecked' && (!docType || d.docType === docType));
@@ -99,13 +63,13 @@ function documentQualityBody(a, ctx) {
     ${dc.unclear ? html`<div class="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">${icon('alert', 'size-4 inline -mt-0.5')}
       ${dc.unclear === 1 ? 'One copy is' : `${dc.unclear} copies are`} blurry or hard to read. Check ${dc.unclear === 1 ? 'it' : 'them'} carefully before verifying.</div>` : ''}
     ${dc.mismatches ? html`<div class="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">${icon('alert', 'size-4 inline -mt-0.5')}
-      The name or number read from ${dc.mismatches === 1 ? 'one copy' : `${dc.mismatches} copies`} may not match the form. See the verification checks below.</div>` : ''}
+      The name or number read from ${dc.mismatches === 1 ? 'one copy' : `${dc.mismatches} copies`} may not match the form. See the lines under the name and number above.</div>` : ''}
     <ul class="divide-y divide-slate-100">${dc.documents.map((f) => html`
       <li class="py-2 first:pt-0 last:pb-0 text-sm">
         <div class="flex flex-wrap items-center gap-2"><span class="font-medium">${DOC_LABEL[f.docType]}</span>${qualityBadge(f.quality)}</div>
         <div class="mt-0.5">${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</div>
         ${f.quality?.problems?.length ? html`<ul class="mt-1 list-disc pl-5 text-xs text-rose-700">${f.quality.problems.map((p) => html`<li>${p}</li>`)}</ul>` : ''}
-        ${f.quality && f.quality.verdict !== 'unchecked' ? html`<p class="mt-1 text-xs text-slate-500">${f.quality.width} × ${f.quality.height} px · sharpness ${f.quality.sharpness} · ${f.quality.readableWords ?? '?'} words read${f.quality.mrz?.found ? ` · passport code line found${f.quality.mrz.valid ? ' and valid' : ''}` : ''}${f.quality.idNumber ? ` · ID number ${f.quality.idNumber} read` : ''}${f.quality.numberOnCopy === true ? ' · the number on the form appears on the copy' : f.quality.numberOnCopy === false ? ' · the number on the form couldn’t be found on the copy (check by eye)' : ''}</p>` : ''}
+        ${f.quality && f.quality.verdict !== 'unchecked' ? html`<p class="mt-1 text-xs text-slate-500">${f.quality.width} × ${f.quality.height} px · sharpness ${f.quality.sharpness} · ${f.quality.readableWords ?? '?'} words read${f.quality.mrz?.found ? ` · passport code line found${f.quality.mrz.valid ? ' and valid' : ''}` : ''}${f.quality.idNumber ? ` · ID number ${f.quality.idNumber} read` : ''}${f.quality.numberOnCopy === true ? ' · the number on the form appears on the copy' : f.quality.numberMatch?.verdict === 'mismatch' ? ` · the copy shows ${f.quality.numberMatch.read}, not the number on the form` : f.quality.numberOnCopy === false ? ' · the number on the form couldn’t be found on the copy (check by eye)' : ''}</p>` : ''}
       </li>`)}</ul>
     ${canAct ? html`<div class="mt-3 flex flex-wrap gap-2">
       <button type="button" data-doc-action="check" class="btn btn-ghost">${icon('refresh', 'size-4')} Check again</button></div>` : ''}`;
@@ -218,7 +182,37 @@ const subCard = (title, body) => html`
 const answer = (label, value, extra = '', wide = false) => html`
   <div class="${wide ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${label}</dt><dd class="text-slate-900 break-words">${value}${extra}</dd></div>`;
 
-function detailCards(a, canEdit) {
+/** Which card a verification check belongs in: the card of the answers it looks at (Biographic when unsure). */
+function checkCard(c) {
+  const cards = (c.documents || []).map(cardOf);
+  return cards.find((x) => x !== 'bio') || (cards.length ? 'bio' : null);
+}
+const FINE = 'btn btn-secondary btn-sm cursor-pointer has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-50 has-[:checked]:text-emerald-800';
+const NOT_FINE = 'btn btn-secondary btn-sm cursor-pointer has-[:checked]:border-rose-400 has-[:checked]:bg-rose-50 has-[:checked]:text-rose-800';
+/**
+ * One verification check, where the coordinator reads the answers it is about: Fine / Not fine buttons while it is
+ * being verified (they belong to the verification form at the foot of the card), or the result once it was.
+ */
+function checkRow(c, { canVerify, result }) {
+  if (canVerify) {
+    return html`
+      <li class="flex flex-col gap-2 p-3 sm:flex-row sm:items-start">
+        <div class="min-w-0 flex-1"><div class="text-sm font-medium text-slate-900">${c.label}</div>${c.description ? html`<div class="text-xs text-slate-500">${c.description}</div>` : ''}</div>
+        <div class="flex shrink-0 gap-2" role="radiogroup" aria-label="${c.label}">
+          <label class="${FINE}"><input type="radio" class="sr-only" form="verify-form" name="c${c.id}" value="yes"> ${icon('check', 'size-3.5')} Fine</label>
+          <label class="${NOT_FINE}"><input type="radio" class="sr-only" form="verify-form" name="c${c.id}" value="no"> ${icon('x', 'size-3.5')} Not fine</label>
+        </div>
+      </li>`;
+  }
+  return html`<li class="flex items-center gap-2 p-3 text-sm"><span class="${result.ok ? 'text-emerald-600' : 'text-rose-600'}">${icon(result.ok ? 'check' : 'x', 'size-4')}</span>${result.label}<span class="ml-auto text-xs ${result.ok ? 'text-emerald-700' : 'text-rose-700'}">${result.ok ? 'Fine' : 'Not fine'}</span></li>`;
+}
+const checksBlock = (rows, canVerify) => (rows.length ? html`
+  <div class="mt-4 rounded-lg ${canVerify ? 'border border-brand-200 bg-brand-50/40' : 'border border-slate-200'}">
+    <p class="px-3 pt-3 text-xs font-semibold tracking-wide text-slate-500 uppercase">Verification</p>
+    <ul class="divide-y divide-slate-200">${rows}</ul>
+  </div>` : '');
+
+function detailCards(a, canEdit, { checks = [], canVerify = false, ctx } = {}) {
   const groups = { bio: [], parent: [], academic: [], fees: [] };
   for (const [k, v] of Object.entries(a.formFields || {})) {
     groups[cardOf(k)].push(answer(k, formValue(v, a), numberDocType(k) ? fieldCheck(a, 'number', numberDocType(k)) : '', String(v).length > 60));
@@ -232,7 +226,20 @@ function detailCards(a, canEdit) {
     );
   }
   const dl = (rows) => html`<dl class="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${rows}</dl>`;
-  const cards = CARDS.filter(([key]) => groups[key].length).map(([key, title]) => subCard(title, dl(groups[key])));
+  // The verification checks (being answered, or as answered) go in the card they are about
+  const v = a.verification;
+  const items = canVerify ? checks.map((c) => ({ c, card: checkCard(c) }))
+    : v ? v.checks.map((r) => { const c = checks.find((x) => x.id === r.id); return { c: c || { id: r.id, label: r.label }, result: r, card: c ? checkCard(c) : null }; }) : [];
+  const rowsFor = (key) => items.filter((x) => x.card === key).map((x) => checkRow(x.c, { canVerify, result: x.result }));
+  // The ID and passport copy check sits with the biographic details
+  const copies = a.documentCheck && (a.documentCheck.documents.length || a.source === 'email') ? html`
+    <div class="mt-4 rounded-lg border ${a.documentCheck.unclear ? 'border-rose-200' : 'border-slate-200'} p-3">
+      <p class="mb-2 text-xs font-semibold tracking-wide text-slate-500 uppercase">ID and passport copies</p>
+      ${documentQualityBody(a, ctx)}
+    </div>` : '';
+  const cards = CARDS.filter(([key]) => groups[key].length || rowsFor(key).length)
+    .map(([key, title]) => subCard(title, html`${groups[key].length ? dl(groups[key]) : ''}${key === 'bio' ? copies : ''}${checksBlock(rowsFor(key), canVerify)}`));
+  a._otherChecks = items.filter((x) => !x.card).map((x) => checkRow(x.c, { canVerify, result: x.result }));
   cards.push(subCard(`All attachments${a.applicationFiles.length ? ` (${a.applicationFiles.length})` : ''}`, a.applicationFiles.length
     ? html`<ul class="space-y-1 text-sm">${a.applicationFiles.map((f) => html`<li>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</li>`)}</ul>`
     : html`<p class="text-sm text-slate-500">No attachments.</p>`));
@@ -294,27 +301,19 @@ async function detailView(el, ctx, id) {
   const canLetter = ctx.can('enrollment.letters') && a.status === 'awaiting_letter';
 
   const v = a.verification;
-  const verificationBody = canVerify ? html`
+  // Verification: each check is answered in the card it is about (above); this is where it is submitted
+  const verificationFooter = () => (canVerify ? html`
     <form id="verify-form" class="space-y-4" novalidate>
-      <p class="text-sm text-slate-600">Check each point and mark whether it is fine. If any point is not fine, the application fails verification and the applicant is emailed to re-apply.</p>
-      <ul class="divide-y divide-slate-200 rounded-lg border border-slate-200">
-        ${checks.map((c) => html`
-          <li class="flex flex-col gap-2 p-3 sm:flex-row sm:items-start">
-            <div class="min-w-0 flex-1"><div class="text-sm font-medium text-slate-900">${c.label}</div>${c.description ? html`<div class="text-xs text-slate-500">${c.description}</div>` : ''}${checkAnswers(a, c)}</div>
-            <div class="flex shrink-0 gap-2" role="radiogroup" aria-label="${c.label}">
-              <label class="btn btn-secondary btn-sm cursor-pointer has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-50 has-[:checked]:text-emerald-800"><input type="radio" class="sr-only" name="c${c.id}" value="yes"> ${icon('check', 'size-3.5')} Fine</label>
-              <label class="btn btn-secondary btn-sm cursor-pointer has-[:checked]:border-rose-400 has-[:checked]:bg-rose-50 has-[:checked]:text-rose-800"><input type="radio" class="sr-only" name="c${c.id}" value="no"> ${icon('x', 'size-3.5')} Not fine</label>
-            </div>
-          </li>`)}
-      </ul>
+      <p class="text-sm text-slate-600">Mark each verification point in the cards above as fine or not. If any point is not fine, the application fails verification and the applicant is emailed to re-apply.</p>
+      ${checksBlock(a._otherChecks, true)}
       <label class="block"><span class="label">Note <span class="opt">(required if anything is not fine; included in the email to the applicant)</span></span><textarea name="note" class="input" rows="3" maxlength="2000"></textarea></label>
       <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
       <div class="flex justify-end"><button type="submit" class="btn btn-primary">Submit verification</button></div>
     </form>` : v ? html`
-      <p class="mb-3 text-sm text-slate-600">${v.passed ? statusBadge('Passed', 'green') : statusBadge('Failed', 'red')} <span class="ml-2">${by(v)}</span></p>
-      <ul class="space-y-1.5 text-sm">${v.checks.map((c) => html`<li class="flex items-center gap-2"><span class="${c.ok ? 'text-emerald-600' : 'text-rose-600'}">${icon(c.ok ? 'check' : 'x', 'size-4')}</span>${c.label}</li>`)}</ul>
+      <p class="text-sm text-slate-600">${v.passed ? statusBadge('Passed', 'green') : statusBadge('Failed', 'red')} <span class="ml-2">${by(v)}</span></p>
+      ${checksBlock(a._otherChecks, false)}
       ${v.note ? html`<blockquote class="mt-3 border-l-2 border-slate-200 pl-3 text-sm whitespace-pre-line text-slate-600">${v.note}</blockquote>` : ''}`
-    : html`<p class="text-sm text-slate-500">Not verified yet. An Application Coordinator verifies it.</p>`;
+    : html`<p class="text-sm text-slate-500">Not verified yet. An Application Coordinator verifies it.</p>`);
 
   const d = a.decision;
   const decisionBody = canDecide ? html`
@@ -418,15 +417,17 @@ async function detailView(el, ctx, id) {
         ${section('Application details', html`
           ${a.mail ? html`<p class="mb-4 text-sm text-slate-500">Received ${fmtDateTime(a.mail.received_at)}${a.mail.from_addr ? ` from ${a.mail.from_addr}` : ''}${a.mail.subject ? html` · <span class="text-slate-700">${a.mail.subject}</span>` : ''}</p>` : ''}
           ${a.locked ? html`<p class="mb-4 text-xs text-slate-500">${icon('lock', 'size-3.5 inline -mt-0.5')} These details came from the application email and can’t be changed.</p>` : ''}
-          <div class="space-y-4">${detailCards(a, canEdit)}</div>
+          <div class="space-y-4">${detailCards(a, canEdit, { checks, canVerify, ctx })}</div>
           ${canEdit ? html`
           <form id="details-form" class="mt-4 space-y-4 border-t border-slate-200 pt-4" novalidate>${a.locked ? html`
             <label class="block"><span class="label">Notes <span class="opt">(for staff; optional)</span></span><textarea name="notes" class="input" rows="3" maxlength="5000">${a.notes || ''}</textarea></label>` : detailsForm(a)}
             <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
             <div class="flex justify-end"><button class="btn btn-secondary" type="submit">${a.locked ? 'Save notes' : 'Save details'}</button></div>
-          </form>` : a.notes ? html`<div class="mt-4 border-t border-slate-200 pt-4 text-sm"><p class="text-slate-500">Notes</p><p class="whitespace-pre-line">${a.notes}</p></div>` : ''}`)}
-        ${a.documentCheck && (a.documentCheck.documents.length || a.source === 'email') ? section('ID and passport copies', documentQualityBody(a, ctx), a.documentCheck.unclear ? 'ring-1 ring-rose-200' : '') : ''}
-        ${section('1. Verification (Application Coordinator)', verificationBody, canVerify ? 'ring-2 ring-brand-200' : '')}
+          </form>` : a.notes ? html`<div class="mt-4 border-t border-slate-200 pt-4 text-sm"><p class="text-slate-500">Notes</p><p class="whitespace-pre-line">${a.notes}</p></div>` : ''}
+          <div class="mt-4 rounded-lg border p-4 ${canVerify ? 'border-brand-200 ring-2 ring-brand-200' : 'border-slate-200'}">
+            <h3 class="mb-3 text-sm font-semibold text-slate-900">1. Verification (Application Coordinator)</h3>
+            ${verificationFooter()}
+          </div>`)}
         ${section('2. Approval (Approver)', decisionBody, canDecide ? 'ring-2 ring-brand-200' : '')}
         ${a.status !== 'rejected' && a.status !== 'failed_validation' ? section('3. ATII letter and application pack (ATII Letter Generator)', letterBody, canLetter ? 'ring-2 ring-brand-200' : '') : ''}
         ${vi ? section('4. Visa, arrival date and arrival', visaBody) : ''}
