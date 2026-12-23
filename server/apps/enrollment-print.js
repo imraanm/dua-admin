@@ -76,7 +76,7 @@ function detailsPages(pdf, fonts, a, files) {
   y -= 10;
 
   const groups = { bio: [], parent: [], academic: [], fees: [] };
-  groups.bio.push(['Applicant name', a.applicantName], ['Email', a.email || '-'], ['Phone', a.phone || '-'], ['Received on', a.receivedOn || '-']);
+  groups.bio.push(['Applicant name', a.applicantName], ['Email', a.email || '-'], ['Phone', a.phone || '-']);
   for (const [k, v] of Object.entries(a.formFields || {})) groups[cardOf(k)].push([k, withoutLinks(v)]);
   const sections = CARDS.filter(([key]) => groups[key].length).map(([key, title]) => [title, groups[key]]);
   sections.push([`All attachments (${files.length})`, files.length ? files.map((f, i) => [`${i + 1}.`, f.name]) : [['', 'No attachments.']]]);

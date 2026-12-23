@@ -222,8 +222,7 @@ function detailCards(a, canEdit, { checks = [], canVerify = false, ctx } = {}) {
     groups.bio.unshift(
       answer('Applicant name', a.applicantName, fieldCheck(a, 'name'), true),
       answer('Email', a.email || '—'), answer('Phone', a.phone || '—'),
-      answer('Received on', fmtDate(a.receivedOn)), answer('Logged by', a.createdBy?.name || 'Mail intake'),
-    );
+    ); // (the received date is shown under the applicant's name at the top)
   }
   const dl = (rows) => html`<dl class="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${rows}</dl>`;
   // The verification checks (being answered, or as answered) go in the card they are about
