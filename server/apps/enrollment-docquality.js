@@ -257,6 +257,37 @@ function ocr(canvas) {
   return next;
 }
 
+/** The picture turned by 90, 180 or 270 degrees clockwise. */
+export function rotate(canvas, deg) {
+  const side = deg % 180 !== 0;
+  const c = createCanvas(side ? canvas.height : canvas.width, side ? canvas.width : canvas.height);
+  const ctx = c.getContext('2d');
+  ctx.translate(c.width / 2, c.height / 2);
+  ctx.rotate((deg * Math.PI) / 180);
+  ctx.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
+  return c;
+}
+
+const goodWords = (words) => words.filter((w) => w.confidence >= 70 && /[A-Za-z0-9]{2,}/.test(w.text));
+
+/**
+ * Reads the copy the right way up. Scans and phone photos are often sideways or upside down, which OCR can't read.
+ * A copy is the right way up when its passport code lines or a valid ID number can be read; until then it is turned a
+ * quarter at a time. If no turn shows them, the turn with the most readable words wins.
+ */
+async function readUpright(canvas, type, s) {
+  let best = null;
+  for (const deg of [0, 270, 90, 180]) {
+    const r = await ocr(deg ? rotate(canvas, deg) : canvas);
+    r.good = goodWords(r.words);
+    r.rotation = deg;
+    const mrz = findMrz(r.text);
+    if (mrz.valid || (mrz.found && mrz.line1) || (type !== 'passport' && findSaId(r.text))) return r;
+    if (!best || r.good.length > best.good.length) best = r;
+  }
+  return best;
+}
+
 /* ---------- does the copy show the name and number on the form? ---------- */
 
 const plain = (s) => String(s || '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Z]+/g, ' ').trim();
@@ -279,6 +310,7 @@ export const mrzNames = (line1) => (line1 ? line1.slice(5).replace(/[^A-Z<]/g, '
  * may differ by one letter (8 or more: two), and the passport's code line counts too.
  * → { verdict: 'match' | 'partial' | 'mismatch' | 'unread', found: [words], missing: [words] }
  */
+const CARD_WORDS = new Set(['REPUBLIC', 'SOUTH', 'AFRICA', 'NATIONAL', 'IDENTITY', 'CARD', 'PASSPORT', 'SURNAME', 'NAMES', 'NAME', 'GIVEN', 'NATIONALITY', 'DATE', 'BIRTH', 'SEX', 'COUNTRY', 'ISSUE', 'EXPIRY', 'AUTHORITY', 'HOME', 'AFFAIRS', 'TYPE', 'CODE', 'NUMBER', 'SIGNATURE', 'HOLDER', 'STATUS', 'CITIZEN']);
 export function matchName(name, text, mrzLine1 = null) {
   const wanted = [...new Set(plain(name).split(' ').filter((w) => w.length >= 2))];
   const words = new Set([...plain(text).split(' ').filter((w) => w.length >= 2), ...mrzNames(mrzLine1)]);
@@ -287,7 +319,9 @@ export function matchName(name, text, mrzLine1 = null) {
   const joined = plain(text).replace(/ /g, '');
   const onCopy = (w) => words.has(w) || (w.length >= 4 && joined.includes(w))
     || (w.length >= 5 && [...words].some((x) => distance(w, x) <= (w.length >= 8 ? 2 : 1)));
-  const found = wanted.filter(onCopy);
+  // Words printed on every card ("REPUBLIC OF SOUTH AFRICA") only count when the rest of the name is there too
+  const own = wanted.filter((w) => !CARD_WORDS.has(w) && onCopy(w));
+  const found = wanted.filter((w) => (CARD_WORDS.has(w) ? own.length === wanted.filter((x) => !CARD_WORDS.has(x)).length && onCopy(w) : own.includes(w)));
   const missing = wanted.filter((w) => !found.includes(w));
   return { verdict: !missing.length ? 'match' : found.length ? 'partial' : 'mismatch', found, missing };
 }
@@ -334,9 +368,9 @@ export async function checkDocument(buf, { type = 'id', name = '', mime = '', fo
   if (blurry) problems.push('The picture is blurry.');
 
   try {
-    const { text, words } = await ocr(cropToDocument(canvas));
-    const good = words.filter((w) => w.confidence >= 70 && /[A-Za-z0-9]{2,}/.test(w.text));
+    const { text, good, rotation } = await readUpright(cropToDocument(canvas), type, s);
     result.readableWords = good.length;
+    if (rotation) result.rotation = rotation;
     result.mrz = findMrz(text);
     result.idNumber = findSaId(text);
     const formDigits = digitsOf(formNumber);

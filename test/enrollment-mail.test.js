@@ -96,6 +96,41 @@ test('reads the full website form: numbered groups, lists, addresses and files',
   assert.equal(f['Full Name of Person Liable for Payment of Fees'], 'dwdwqdwq');
 });
 
+test('reads the current website form, whose answers have no ids', () => {
+  const answer = (label, value) => `<div>\n  <label>${label} </label>\n ${value}\n</div>\n`;
+  const group = (n, title, body) => `<fieldset>\n<legend><span>${n} - ${title}</span></legend>\n<div>\n${body}</div>\n</fieldset>\n`;
+  const html = `<html><body id="mimemail-body"><div id="center"><div id="main"><div>Assalamualaikum</div>
+Submitted on Wednesday, 23 December, 2026 - 09:42
+
+Submitted values are:
+
+${answer('First Name', '<span></span> Amina <span></span>')}${answer('Surname', '<span></span> Testwoman <span></span>')}${answer('Passport Number', '<span></span> X1234567 <span></span>')}
+${answer('Passport Copy', '<a href="https://dua.org.za/sites/default/files/webform/applications/passport%20scan.pdf">passport scan.pdf</a>')}
+${answer('Contact Number', '<span></span> 0215550199 <span></span>')}${answer('Email Address', 'amina@example.com')}
+${answer('Medication Details', 'Medication Details * Vitamin D')}
+${answer('Course Selection', '<div><ul>\n<li>*\tQiraat</li>\n<li>*\tIfta</li>\n</ul></div>')}
+${answer('Confirmation of Quraan-e-Majeed Recitation Letter', ' ')}
+${group(1, 'Previous Institute Details', answer('Institute Name', '<span></span> Darul Test <span></span>'))}${group(2, 'Previous Institute Details', answer('Institute Name', '<span></span>   <span></span>'))}
+${group(1, 'Report Card', answer('Report Card 1', '<a href="https://dua.org.za/sites/default/files/webform/report.pdf">report.pdf</a>'))}
+${answer('Parent/Guardian Email Address', 'parent@example.com')}
+</div></div></body></html>`;
+  const r = mail.applicationFromMail({ html });
+  assert.equal(r.problem, undefined);
+  assert.equal(r.application.name, 'Amina Testwoman');
+  assert.equal(r.application.email, 'amina@example.com');
+  assert.equal(r.application.phone, '0215550199');
+  const f = r.application.fields;
+  assert.equal(f['Passport Number'], 'X1234567');
+  assert.equal(f['Passport Copy'], 'passport scan.pdf (https://dua.org.za/sites/default/files/webform/applications/passport%20scan.pdf)');
+  assert.equal(f['Medication Details'], 'Vitamin D'); // the label repeated in the answer is left out
+  assert.equal(f['Course Selection'], 'Qiraat\nIfta');
+  assert.equal(f['Institute Name (1)'], 'Darul Test');
+  assert.equal(f['Institute Name (2)'], undefined); // left empty
+  assert.match(f['Report Card 1'], /^report\.pdf \(https:/); // already numbered: no "(1)" added
+  assert.equal(f['Parent/Guardian Email Address'], 'parent@example.com');
+  assert.equal(f['Confirmation of Quraan-e-Majeed Recitation Letter'], undefined);
+});
+
 test('one-line "Label: value" text works too; a mistyped email falls back to Reply-To', () => {
   const r = mail.applicationFromMail({ text: 'Full name: Sara Moosa\nEmail: sara at example\nMessage: I would like to apply.', replyTo: 'sara@example.com' });
   assert.equal(r.application.name, 'Sara Moosa');
@@ -176,7 +211,7 @@ test('the mailbox check logs applications, skips duplicates and lists the rest a
   const wd = await call('GET', `/apps/enrollment/${w.applications[0].id}`);
   const wa = wd.application;
   // Each check lists the form answers and documents to show under it
-  assert.deepEqual(wd.checks.map((c) => c.documents), [['Applicant name', 'ID Copy', 'Passport'], ['ID Number', 'ID Copy', 'Passport'], ['Previous Studies', 'Previous Institute', 'Previous Institues', 'Institute', 'Number of Report cards'], ['Letter of recommendation']]);
+  assert.deepEqual(wd.checks.map((c) => c.documents), [['Applicant name', 'ID Copy', 'Passport'], ['ID Number', 'ID Copy', 'Passport'], ['Previous Studies', 'Previous Institute', 'Previous Institues', 'Number of Previous Institutes', 'Institute', 'Number of Report cards', 'Report Card'], ['Letter of recommendation', 'Parent/Guardian Character Reference']]);
   assert.equal(wa.receivedOn, '2026-12-08');
   assert.equal(wa.formFields['Course Selection'], 'Ifta');
   assert.deepEqual(wa.applicationFiles.map((x) => x.name), ['id-copy.png', 'report-card.pdf']);

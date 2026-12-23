@@ -122,43 +122,56 @@ function closeOf(src, from, tag) {
 }
 
 /**
- * The website's application form (Drupal Webform) mails each answer as
- *   <div id="webform-component-<key>"><label>Label </label> value</div>
- * with repeated groups (previous institutes, report cards, previous students) in numbered fieldsets.
+ * The website's application form (Drupal Webform) mails each answer as a <div> that starts with its <label>:
+ *   <div id="webform-component-<key>"><label>Label </label> value</div>   (older mails)
+ *   <div><label>Label </label> value</div>                                (current mails)
+ * with repeated groups (previous institutes, report cards, previous students) in numbered fieldsets: the number is at
+ * the end of the fieldset's id, or at the start of its legend ("2 - Previous Institute Details").
  * Reads the answers in order: [{label, value}], or null when the mail is not in that format.
- * - An answer in a numbered group gets the number after its label: "Institute Name (2)".
+ * - An answer in a numbered group gets the number after its label: "Institute Name (2)", unless the label already
+ *   ends with it ("Report Card 2").
  * - A file answer is the file's name followed by its link on the website: "ID.pdf (https://...)".
  * - A list answer (several options ticked) has one option per line.
  */
 export function readWebform(html) {
   const src = String(html || '');
-  if (!/id=["']?webform-component-/i.test(src)) return null;
+  const byId = /id=["']?webform-component-/i.test(src);
+  if (!byId && !/<div\b[^>]*>\s*<label\b/i.test(src)) return null;
   const groups = [];
-  for (const m of src.matchAll(/<fieldset\b[^>]*id=["']?webform-component-([^"'\s>]+)["']?[^>]*>/gi)) {
-    const n = /-(\d+)$/.exec(m[1]);
-    if (n) groups.push({ start: m.index, end: closeOf(src, m.index, 'fieldset').end, n: Number(n[1]) });
+  for (const m of src.matchAll(/<fieldset\b[^>]*>/gi)) {
+    const { end, innerEnd } = closeOf(src, m.index, 'fieldset');
+    const id = /id=["']?webform-component-([^"'\s>]+)/i.exec(m[0]);
+    const legend = /<legend\b[^>]*>([\s\S]*?)<\/legend>/i.exec(src.slice(m.index, innerEnd));
+    const n = (id && /-(\d+)$/.exec(id[1])) || (legend && /^\s*(\d+)\s*[-–—.:)]/.exec(htmlToText(legend[1])));
+    if (n) groups.push({ start: m.index, end, n: Number(n[1]) });
   }
   const out = [];
   const seen = new Map();
-  for (const m of src.matchAll(/<div\b[^>]*id=["']?webform-component-[^"'\s>]+["']?[^>]*>/gi)) {
+  const answers = byId ? /<div\b[^>]*id=["']?webform-component-[^"'\s>]+["']?[^>]*>/gi : /<div\b[^>]*>(?=\s*<label\b)/gi;
+  for (const m of src.matchAll(answers)) {
     const { innerEnd } = closeOf(src, m.index, 'div');
     const inner = src.slice(m.index + m[0].length, innerEnd);
     const lab = /<label[^>]*>([\s\S]*?)<\/label>/i.exec(inner);
     if (!lab) continue;
     let label = htmlToText(lab[1]).replace(/\s+/g, ' ').replace(/[\s:*]+$/, '').trim();
     if (!label) continue;
-    const value = htmlToText(inner.slice(lab.index + lab[0].length)
+    let value = htmlToText(inner.slice(lab.index + lab[0].length)
       .replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, text) => `${htmlToText(text)} (${href})\n`)
       .replace(/<\/li>/gi, '\n'))
       .split('\n').map((l) => l.replace(/^[*•·\-\t ]+/, '').trim()).filter(Boolean).join('\n');
+    // Some answers repeat their label first: "Medication Details * none".
+    if (value.toLowerCase().startsWith(label.toLowerCase())) {
+      const rest = value.slice(label.length);
+      if (/^\s*\*/.test(rest)) value = rest.replace(/^\s*\*\s*/, '');
+    }
     const group = groups.filter((g) => g.start < m.index && m.index < g.end).sort((x, y) => y.start - x.start)[0];
-    if (group) label = `${label} (${group.n})`;
+    if (group && !new RegExp(`\\b${group.n}$`).test(label)) label = `${label} (${group.n})`;
     const count = (seen.get(label) || 0) + 1;
     seen.set(label, count);
     if (count > 1) label = `${label} (${count})`;
     out.push({ label, value });
   }
-  return out;
+  return out.length ? out : null;
 }
 
 /** Reads the labelled fields out of a mail's text, in order: [{label, value}]. */

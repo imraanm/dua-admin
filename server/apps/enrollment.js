@@ -152,8 +152,8 @@ const saveSettings = (s) => db.prepare("INSERT INTO enrollment_settings (key, va
 const SAMPLE_CHECKS = [
   ['Name and surname match the documents', 'The name and surname on the form match those on the uploaded ID or passport copy and the other documents.', 'Applicant name, ID Copy, Passport'],
   ['ID or passport number matches', 'The ID number or passport number on the form matches the uploaded ID or passport copy.', 'ID Number, ID Copy, Passport'],
-  ['Previous academic records verified', 'The previous institute’s report cards or academic records are uploaded and in order.', 'Previous Studies, Previous Institute, Previous Institues, Institute, Number of Report cards'],
-  ['Letter of recommendation verified', 'The letter of recommendation is uploaded and in order.', 'Letter of recommendation'],
+  ['Previous academic records verified', 'The previous institute’s report cards or academic records are uploaded and in order.', 'Previous Studies, Previous Institute, Previous Institues, Number of Previous Institutes, Institute, Number of Report cards, Report Card'],
+  ['Letter of recommendation verified', 'The letter of recommendation is uploaded and in order.', 'Letter of recommendation, Parent/Guardian Character Reference'],
 ];
 const docList = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
 const checkShape = (c) => ({ id: c.id, label: c.label, description: c.description, documents: docList(c.documents) });
@@ -787,6 +787,14 @@ export default {
   },
 
   upgrades: [
+    {
+      // The current website form names report cards "Report Card 1"… and the recommendation "Parent/Guardian Character Reference Letter"
+      id: 'enrollment-check-documents-form-2026-12',
+      run() {
+        const OLD = { 'Previous academic records verified': 'Previous Studies, Previous Institute, Previous Institues, Institute, Number of Report cards', 'Letter of recommendation verified': 'Letter of recommendation' };
+        for (const [l, , docs] of SAMPLE_CHECKS) if (OLD[l]) db.prepare('UPDATE enrollment_checks SET documents = ? WHERE label = ? AND documents = ?').run(docs, l, OLD[l]);
+      },
+    },
     {
       // The website form lists each previous institute's details and report cards in numbered groups
       id: 'enrollment-check-documents-institutes',

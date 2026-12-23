@@ -113,6 +113,30 @@ test('an ID card scanned on a full A4 page (600 dpi) is cropped out and read', a
   assert.equal(r.numberMatch.verdict, 'match');
 });
 
+test('a sideways or upside-down copy is turned the right way up and read', async () => {
+  const { loadImage, createCanvas } = await import('@napi-rs/canvas');
+  const turned = async (file, deg) => {
+    const img = await loadImage(sample(file));
+    const c = createCanvas(img.width, img.height);
+    c.getContext('2d').drawImage(img, 0, 0);
+    return q.rotate(c, deg).encode('jpeg', 90);
+  };
+  const passport = await q.checkDocument(await turned('passport-sharp.jpg', 90), { type: 'passport', formNumber: 'L898902C3', formName: 'Anna Maria Eriksson' });
+  assert.equal(passport.verdict, 'good', passport.problems.join(' '));
+  assert.equal(passport.rotation, 270);
+  assert.equal(passport.nameMatch.verdict, 'match');
+  assert.equal(passport.numberMatch.verdict, 'match');
+  const id = await q.checkDocument(await turned('id-sharp.jpg', 180), { type: 'id', formNumber: '8001015009087', formName: 'Yusuf Testman' });
+  assert.equal(id.idNumber, '8001015009087');
+  assert.equal(id.nameMatch.verdict, 'match');
+});
+
+test('words printed on every card don’t count as the applicant’s name', () => {
+  const card = 'REPUBLIC OF SOUTH AFRICA NATIONAL IDENTITY CARD SURNAME DAVIDS NAMES EBRAHIM';
+  assert.equal(q.matchName('Testsa South', card).verdict, 'mismatch');
+  assert.equal(q.matchName('Ebrahim South Davids', card).verdict, 'match');
+});
+
 test('a copy that can’t be read reports the name as unread, not as someone else’s', async () => {
   const r = await q.checkDocument(sample('id-blank.jpg'), { type: 'id', formName: 'Yusuf Testman', formNumber: '8001015009087' });
   assert.equal(r.verdict, 'poor');
