@@ -300,7 +300,7 @@ test('answers marked as not valid fail verification and are listed in the email 
   assert.equal(r.application.status, 'failed_validation');
   assert.deepEqual(r.application.verification.flags, [{ field: 'Nationality', reason: 'Not a country' }, { field: 'Applicant name', reason: null }]);
   const mailBody = r.application.emails.find((m) => m.kind === 'failed_validation').body;
-  assert.match(mailBody, /- Nationality: Not a country\n- Applicant name is not valid/);
+  assert.match(mailBody, /- Nationality: Not a country\n- Applicant name is invalid/);
 });
 
 test('with nothing marked as not valid, verifying passes without any checks', async () => {

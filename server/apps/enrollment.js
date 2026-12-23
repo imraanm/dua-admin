@@ -643,8 +643,8 @@ const TARGET = 'enrollment_application';
 /** Applications read from the website form: what the applicant sent can't be changed (staff notes can). */
 const fromForm = (a) => !!a.fields;
 const FORM_FIELDS = ['applicantName', 'email', 'phone'];
-/** "Surname: not a real name", or "Surname is not valid" without a reason. */
-const flagText = (f) => (f.reason ? `${f.field}: ${f.reason}` : `${f.field} is not valid`);
+/** "Surname: not a real name", or "Surname is invalid" without a reason. */
+const flagText = (f) => (f.reason ? `${f.field}: ${f.reason}` : `${f.field} is invalid`);
 
 /* ---------- module ---------- */
 
@@ -1110,7 +1110,7 @@ export default {
       // Answers marked as not valid (nonsense, a made-up number…): each one fails verification and is named in the email
       const known = new Set(['Applicant name', 'Email', 'Phone', ...Object.keys(a.fields ? JSON.parse(a.fields) : {})]);
       const rawFlags = Array.isArray(req.body?.flags) ? req.body.flags : [];
-      if (rawFlags.length > 200) throw httpError(400, 'Too many answers marked as not valid.');
+      if (rawFlags.length > 200) throw httpError(400, 'Too many answers marked as invalid.');
       const flags = [];
       for (const f of rawFlags) {
         const field = str(f?.field, { field: 'Field', max: 200 });

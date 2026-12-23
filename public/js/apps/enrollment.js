@@ -265,9 +265,9 @@ function answer(label, value, extra = '', wide = false, { a, canVerify = false, 
   <div class="${wide ? 'sm:col-span-2' : ''} ${flag ? 'rounded-md bg-rose-50 p-2 -m-2' : ''}" data-flag-field="${canVerify ? label : ''}">
     <dt class="text-slate-500">${label}</dt><dd class="text-slate-900 break-words">${value}${extra}</dd>
     ${hint ? html`<p class="mt-1 text-xs text-amber-700">${icon('alert', 'size-3.5 inline -mt-0.5')} Looks unusual: ${hint}</p>` : ''}
-    ${flag ? html`<p class="mt-1 text-xs text-rose-700">${icon('x', 'size-3.5 inline -mt-0.5')} Marked as not valid${flag.reason ? `: ${flag.reason}` : ''}</p>` : ''}
+    ${flag ? html`<p class="mt-1 text-xs text-rose-700">${icon('x', 'size-3.5 inline -mt-0.5')} Marked as invalid${flag.reason ? `: ${flag.reason}` : ''}</p>` : ''}
     ${canVerify ? html`
-      <button type="button" data-flag-toggle class="btn btn-secondary btn-sm mt-2 hover:text-rose-700">${icon('x', 'size-3.5')} <span>Mark as not valid</span></button>
+      <button type="button" data-flag-toggle class="btn btn-secondary btn-sm mt-2 hover:text-rose-700">${icon('x', 'size-3.5')} <span>Mark as invalid</span></button>
       <div data-flag-box class="mt-1 hidden">
         <input data-flag-reason class="input py-1 text-xs" maxlength="300" placeholder="Why? (optional, included in the email to the applicant)">
       </div>` : ''}
@@ -514,7 +514,7 @@ async function detailView(el, ctx, id) {
           ${a.mail ? html`<p class="mb-4 text-sm text-slate-500">Received ${fmtDateTime(a.mail.received_at)}${a.mail.from_addr ? ` from ${a.mail.from_addr}` : ''}${a.mail.subject ? html` · <span class="text-slate-700">${a.mail.subject}</span>` : ''}</p>` : ''}
           ${canVerify ? html`<div class="mb-4 rounded-lg border border-brand-200 bg-brand-50/40 p-4">
             <h3 class="text-sm font-semibold text-slate-900">1. Verification (Application Coordinator)</h3>
-            <p class="mt-1 text-sm text-slate-600">${checks.length ? 'Mark each verification point in the cards below as fine or not, and mark' : 'Examine each field and uploaded file below, and mark'} any that isn’t valid. If anything is marked, the application fails verification and the applicant is emailed to re-apply, with the answers to correct listed. Otherwise it is verified and sent for approval.</p>
+            <p class="mt-1 text-sm text-slate-600">${checks.length ? 'Mark each verification point in the cards below as fine or not, and mark' : 'Examine each field and uploaded file below, and mark'} any that is invalid. If anything is marked, the application fails verification and the applicant is emailed to re-apply, with the answers to correct listed. Otherwise it is verified and sent for approval.</p>
           </div>` : ''}
           <div class="space-y-4">${detailCards(a, canEdit, { checks, canVerify, ctx })}</div>
           ${canEdit ? html`
@@ -568,7 +568,7 @@ async function detailView(el, ctx, id) {
     const on_ = d.classList.toggle('is-flagged');
     d.classList.toggle('bg-rose-50', on_); d.classList.toggle('rounded-md', on_); d.classList.toggle('p-2', on_); d.classList.toggle('-m-2', on_);
     $('[data-flag-box]', d).classList.toggle('hidden', !on_);
-    b.querySelector('span').textContent = on_ ? 'Marked as not valid (undo)' : 'Mark as not valid';
+    b.querySelector('span').textContent = on_ ? 'Marked as invalid (undo)' : 'Mark as invalid';
     for (const c of ['text-rose-700', 'border-rose-400', 'bg-rose-100']) b.classList.toggle(c, on_);
     if (on_) $('[data-flag-reason]', d).focus();
   });
