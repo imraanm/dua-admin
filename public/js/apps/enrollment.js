@@ -262,7 +262,7 @@ function answer(label, value, extra = '', wide = false, { a, canVerify = false, 
     ${hint ? html`<p class="mt-1 text-xs text-amber-700">${icon('alert', 'size-3.5 inline -mt-0.5')} Looks unusual: ${hint}</p>` : ''}
     ${flag ? html`<p class="mt-1 text-xs text-rose-700">${icon('x', 'size-3.5 inline -mt-0.5')} Marked as not valid${flag.reason ? `: ${flag.reason}` : ''}</p>` : ''}
     ${canVerify ? html`
-      <button type="button" data-flag-toggle class="mt-1 text-xs text-slate-400 hover:text-rose-700">Mark as not valid</button>
+      <button type="button" data-flag-toggle class="btn btn-secondary btn-sm mt-2 hover:text-rose-700">${icon('x', 'size-3.5')} <span>Mark as not valid</span></button>
       <div data-flag-box class="mt-1 hidden">
         <input data-flag-reason class="input py-1 text-xs" maxlength="300" placeholder="Why? (optional, included in the email to the applicant)">
       </div>` : ''}
@@ -563,8 +563,8 @@ async function detailView(el, ctx, id) {
     const on_ = d.classList.toggle('is-flagged');
     d.classList.toggle('bg-rose-50', on_); d.classList.toggle('rounded-md', on_); d.classList.toggle('p-2', on_); d.classList.toggle('-m-2', on_);
     $('[data-flag-box]', d).classList.toggle('hidden', !on_);
-    b.textContent = on_ ? 'Marked as not valid · undo' : 'Mark as not valid';
-    b.classList.toggle('text-rose-700', on_);
+    b.querySelector('span').textContent = on_ ? 'Marked as not valid (undo)' : 'Mark as not valid';
+    for (const c of ['text-rose-700', 'border-rose-400', 'bg-rose-100']) b.classList.toggle(c, on_);
     if (on_) $('[data-flag-reason]', d).focus();
   });
 
