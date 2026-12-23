@@ -211,7 +211,7 @@ test('the mailbox check logs applications, skips duplicates and lists the rest a
   const wd = await call('GET', `/apps/enrollment/${w.applications[0].id}`);
   const wa = wd.application;
   // Each check lists the form answers and documents to show under it
-  assert.deepEqual(wd.checks.map((c) => c.documents), [['Applicant name', 'ID Copy', 'Passport'], ['ID Number', 'ID Copy', 'Passport'], ['Previous Studies', 'Previous Institute', 'Previous Institues', 'Number of Previous Institutes', 'Institute', 'Number of Report cards', 'Report Card'], ['Letter of recommendation', 'Parent/Guardian Character Reference']]);
+  assert.deepEqual(wd.checks.map((c) => c.documents), [['Previous Studies', 'Previous Institute', 'Previous Institues', 'Number of Previous Institutes', 'Institute', 'Number of Report cards', 'Report Card'], ['Letter of recommendation', 'Parent/Guardian Character Reference']]);
   assert.equal(wa.receivedOn, '2026-12-08');
   assert.equal(wa.formFields['Course Selection'], 'Ifta');
   assert.deepEqual(wa.applicationFiles.map((x) => x.name), ['id-copy.png', 'report-card.pdf']);

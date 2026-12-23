@@ -249,7 +249,7 @@ test('the coordinator logs an application; it awaits processing with an intake r
 
 test('verification: every check must be answered; all fine → numbered and awaiting approval', async () => {
   const { checks } = await coord.get(`/apps/enrollment/${appId}`);
-  assert.ok(checks.length >= 3);
+  assert.ok(checks.length >= 2);
   assert.equal((await appr.post(`/apps/enrollment/${appId}/verify`, { checks: {} })).status, 403);
   assert.equal((await coord.post(`/apps/enrollment/${appId}/verify`, { checks: { [checks[0].id]: true } })).status, 400);
   const all = Object.fromEntries(checks.map((c) => [c.id, true]));

@@ -156,6 +156,8 @@ const SAMPLE_CHECKS = [
   ['Previous academic records verified', 'The previous institute’s report cards or academic records are uploaded and in order.', 'Previous Studies, Previous Institute, Previous Institues, Number of Previous Institutes, Institute, Number of Report cards, Report Card'],
   ['Letter of recommendation verified', 'The letter of recommendation is uploaded and in order.', 'Letter of recommendation, Parent/Guardian Character Reference'],
 ];
+// Answered on the name and number themselves now (what the copy shows, and Mark as not valid): kept, but switched off
+const RETIRED_CHECKS = ['Name and surname match the documents', 'ID or passport number matches'];
 const docList = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
 const checkShape = (c) => ({ id: c.id, label: c.label, description: c.description, documents: docList(c.documents) });
 const PLACEHOLDER_CHECKS = ['Applicant details are complete', 'Required documents are attached', 'Applicant meets the entry requirements'];
@@ -789,12 +791,19 @@ export default {
     // The first version's placeholder statuses
     db.exec(`UPDATE enrollment_applications SET status = 'awaiting_processing' WHERE status NOT IN (${STATUS_KEYS.map((k) => `'${k}'`).join(',')})`);
     if (!db.prepare('SELECT 1 FROM enrollment_checks LIMIT 1').get()) {
-      const ins = db.prepare('INSERT INTO enrollment_checks (label, description, sort, active, created_at, documents) VALUES (?, ?, ?, 1, ?, ?)');
-      SAMPLE_CHECKS.forEach(([l, d, docs], i) => ins.run(l, d, i + 1, now(), docs));
+      const ins = db.prepare('INSERT INTO enrollment_checks (label, description, sort, active, created_at, documents) VALUES (?, ?, ?, ?, ?, ?)');
+      SAMPLE_CHECKS.forEach(([l, d, docs], i) => ins.run(l, d, i + 1, RETIRED_CHECKS.includes(l) ? 0 : 1, now(), docs));
     }
   },
 
   upgrades: [
+    {
+      // The name and number are now checked on the answers themselves (the copy's reading, and Mark as not valid)
+      id: 'enrollment-retire-name-number-checks',
+      run() {
+        db.prepare(`UPDATE enrollment_checks SET active = 0 WHERE label IN (${RETIRED_CHECKS.map(() => '?').join(',')})`).run(...RETIRED_CHECKS);
+      },
+    },
     {
       // The current website form names report cards "Report Card 1"… and the recommendation "Parent/Guardian Character Reference Letter"
       id: 'enrollment-check-documents-form-2026-12',
@@ -825,8 +834,8 @@ export default {
         const rows = db.prepare('SELECT label FROM enrollment_checks').all().map((r) => r.label);
         if (rows.length !== PLACEHOLDER_CHECKS.length || !rows.every((l) => PLACEHOLDER_CHECKS.includes(l))) return;
         db.prepare('UPDATE enrollment_checks SET active = 0').run();
-        const ins = db.prepare('INSERT INTO enrollment_checks (label, description, sort, active, created_at, documents) VALUES (?, ?, ?, 1, ?, ?)');
-        SAMPLE_CHECKS.forEach(([l, d, docs], i) => ins.run(l, d, 10 + i, now(), docs));
+        const ins = db.prepare('INSERT INTO enrollment_checks (label, description, sort, active, created_at, documents) VALUES (?, ?, ?, ?, ?, ?)');
+        SAMPLE_CHECKS.forEach(([l, d, docs], i) => ins.run(l, d, 10 + i, RETIRED_CHECKS.includes(l) ? 0 : 1, now(), docs));
       },
     },
     {
