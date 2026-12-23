@@ -272,6 +272,30 @@ export async function processMessage(source, meta = {}) {
 }
 
 /** The attachments of a stored mail, read again from the original message. */
+/**
+ * Reads the emails that need attention again: one the app couldn't read before (the website changed its email, say)
+ * becomes an application once it can. → the number of applications made.
+ */
+export async function rereadAttention() {
+  if (!onApplication) return 0;
+  let made = 0;
+  for (const m of db.prepare("SELECT id, raw, received_at, message_id, subject FROM enrollment_inbound_mails WHERE status = 'attention' AND raw IS NOT NULL ORDER BY id").all()) {
+    try {
+      const parsed = await simpleParser(m.raw, { skipImageLinks: true });
+      const result = applicationFromMail({ html: parsed.html || null, text: parsed.text || '', replyTo: parsed.replyTo?.value?.[0]?.address, fromName: parsed.replyTo?.value?.[0]?.name });
+      if (result.problem) continue;
+      tx(() => {
+        if (db.prepare("SELECT status FROM enrollment_inbound_mails WHERE id = ?").get(m.id)?.status !== 'attention') return;
+        db.prepare("UPDATE enrollment_inbound_mails SET status = 'application', problem = NULL, body_text = ? WHERE id = ?").run(result.body.slice(0, 100000), m.id);
+        const applicationId = onApplication(result.application, { id: m.id, receivedAt: m.received_at, messageId: m.message_id, subject: m.subject }, realAttachments(parsed));
+        db.prepare('UPDATE enrollment_inbound_mails SET application_id = ? WHERE id = ?').run(applicationId, m.id);
+        made++;
+      });
+    } catch (err) { console.error(`[enrollment] could not read email ${m.id} again:`, err.message); }
+  }
+  return made;
+}
+
 export async function mailAttachments(mailId) {
   const raw = db.prepare('SELECT raw FROM enrollment_inbound_mails WHERE id = ?').get(mailId)?.raw;
   return raw ? realAttachments(await simpleParser(raw, { skipImageLinks: true })) : [];
@@ -318,7 +342,7 @@ async function runCheck() {
   const cfg = mailConfig();
   if (!mailConfigured()) return { ok: false, configured: false };
   const started = now();
-  const result = { applications: 0, attention: 0, duplicates: 0, fetched: 0 };
+  const result = { applications: await rereadAttention(), attention: 0, duplicates: 0, fetched: 0 };
   const client = new ImapFlow({
     host: cfg.host, port: cfg.port, secure: cfg.secure, auth: { user: cfg.user, pass: cfg.pass },
     logger: false, disableAutoIdle: true, socketTimeout: 60_000, tls: { rejectUnauthorized: !cfg.tlsInsecure },

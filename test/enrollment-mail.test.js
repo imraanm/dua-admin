@@ -246,3 +246,21 @@ test('a coordinator logs an unreadable email by hand, or dismisses it', async ()
   assert.equal((await call('POST', `/apps/enrollment/inbox/${m.id}/dismiss`, {})).status, 409);
   assert.equal((await call('GET', '/apps/enrollment/inbox')).mails.length, 0);
 });
+
+test('an email the app couldn’t read before becomes an application once it can', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const d = new DatabaseSync(path.join(DATA_DIR, 'dua-admin.db'));
+  // As an older version of the app left it: parked under Needs attention, with the email kept
+  const raw = FORM.replace('<form-1@institution.example>', '<form-old@institution.example>').replace(/Hamza/gi, 'Rashid').replace(/Ally/g, 'Older');
+  d.prepare(`INSERT INTO enrollment_inbound_mails (mailbox, uid_validity, uid, message_id, received_at, subject, status, problem, raw, created_at)
+    VALUES ('INBOX', 'old', 1, '<form-old@institution.example>', '2026-12-20T08:00:00.000Z', 'Application Submission', 'attention', 'The applicant’s name and email address could not be found in the mail.', ?, '2026-12-20T08:00:00.000Z')`).run(raw);
+  d.close();
+  assert.equal((await call('GET', '/apps/enrollment/inbox')).mails.length, 1);
+  const r = await call('POST', '/apps/enrollment/inbox/check');
+  assert.equal(r.result.applications, 1);
+  assert.equal((await call('GET', '/apps/enrollment/inbox')).mails.length, 0);
+  const a = (await call('GET', `/apps/enrollment/${(await call('GET', '/apps/enrollment?q=rashid@example.com')).applications[0].id}`)).application;
+  assert.equal(a.email, 'rashid@example.com');
+  assert.equal(a.formFields.Country, 'Malawi');
+  assert.equal(a.applicationFiles[0].name, 'passport.pdf');
+});
