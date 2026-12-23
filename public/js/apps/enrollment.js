@@ -509,7 +509,7 @@ async function detailView(el, ctx, id) {
           ${a.mail ? html`<p class="mb-4 text-sm text-slate-500">Received ${fmtDateTime(a.mail.received_at)}${a.mail.from_addr ? ` from ${a.mail.from_addr}` : ''}${a.mail.subject ? html` · <span class="text-slate-700">${a.mail.subject}</span>` : ''}</p>` : ''}
           ${canVerify ? html`<div class="mb-4 rounded-lg border border-brand-200 bg-brand-50/40 p-4">
             <h3 class="text-sm font-semibold text-slate-900">1. Verification (Application Coordinator)</h3>
-            <p class="mt-1 text-sm text-slate-600">${checks.length ? 'Mark each verification point in the cards below as fine or not, and mark' : 'Read each answer and upload below, and mark'} any that isn’t valid. If anything is marked, the application fails verification and the applicant is emailed to re-apply, with the answers to correct listed. Otherwise it is verified and sent for approval.</p>
+            <p class="mt-1 text-sm text-slate-600">${checks.length ? 'Mark each verification point in the cards below as fine or not, and mark' : 'Examine each field and uploaded file below, and mark'} any that isn’t valid. If anything is marked, the application fails verification and the applicant is emailed to re-apply, with the answers to correct listed. Otherwise it is verified and sent for approval.</p>
           </div>` : ''}
           <div class="space-y-4">${detailCards(a, canEdit, { checks, canVerify, ctx })}</div>
           ${canEdit ? html`
