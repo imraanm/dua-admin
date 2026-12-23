@@ -65,6 +65,11 @@ function copyQuality(f, ctx, { link = true } = {}) {
       ${q && q.verdict !== 'unchecked' ? html`<p class="mt-0.5 text-slate-500">${q.width} × ${q.height} px · sharpness ${q.sharpness} · ${q.readableWords ?? '?'} words read${q.mrz?.found ? ` · passport code line found${q.mrz.valid ? ' and valid' : ''}` : ''}${q.idNumber ? ` · ID number ${q.idNumber} read` : ''}</p>` : ''}
     </div>`;
 }
+/** The form question a file was uploaded under ("ID Copy", "Report Card 2"), by its own link on the form. */
+function fieldOfFile(a, fileId) {
+  const urls = Object.entries(a.formFileLinks || {}).filter(([, id]) => id === fileId).map(([u]) => u);
+  return Object.entries(a.formFields || {}).find(([, v]) => urls.some((u) => String(v).includes(`(${u})`)))?.[0] || null;
+}
 /** The copies a file answer ("ID Copy", "Passport Copy") links to. */
 const copiesOf = (a, value) => {
   const ids = [...String(value).matchAll(/\((https:[^)\s]+)\)/g)].map((m) => a.formFileLinks?.[m[1]]).filter(Boolean);
@@ -333,7 +338,7 @@ function detailCards(a, canEdit, { checks = [], canVerify = false, ctx } = {}) {
     .map(([key, title]) => subCard(title, html`${groups[key].length ? dl(groups[key]) : ''}${key === 'bio' ? copies : ''}${checksBlock(rowsFor(key), canVerify)}`));
   a._otherChecks = items.filter((x) => !x.card).map((x) => checkRow(x.c, { canVerify, result: x.result }));
   cards.push(subCard(`All attachments${a.applicationFiles.length ? ` (${a.applicationFiles.length})` : ''}`, a.applicationFiles.length
-    ? html`<ul class="space-y-1 text-sm">${a.applicationFiles.map((f) => html`<li>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</li>`)}</ul>`
+    ? html`<ul class="space-y-1.5 text-sm">${a.applicationFiles.map((f) => html`<li class="sm:flex sm:gap-3"><span class="shrink-0 text-slate-500 sm:w-56">${fieldOfFile(a, f.id) || 'Attached to the email'}</span><span>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</span></li>`)}</ul>`
     : html`<p class="text-sm text-slate-500">No attachments.</p>`));
   return cards;
 }

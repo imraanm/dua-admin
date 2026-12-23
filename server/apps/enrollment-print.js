@@ -79,7 +79,11 @@ function detailsPages(pdf, fonts, a, files) {
   groups.bio.push(['Applicant name', a.applicantName], ['Email', a.email || '-'], ['Phone', a.phone || '-']);
   for (const [k, v] of Object.entries(a.formFields || {})) groups[cardOf(k)].push([k, withoutLinks(v)]);
   const sections = CARDS.filter(([key]) => groups[key].length).map(([key, title]) => [title, groups[key]]);
-  sections.push([`All attachments (${files.length})`, files.length ? files.map((f, i) => [`${i + 1}.`, f.name]) : [['', 'No attachments.']]]);
+  const fieldOf = (f) => {
+    const urls = Object.entries(a.formFileLinks || {}).filter(([, id]) => id === f.id).map(([u]) => u);
+    return Object.entries(a.formFields || {}).find(([, v]) => urls.some((u) => String(v).includes(`(${u})`)))?.[0] || 'Attached to the email';
+  };
+  sections.push([`All attachments (${files.length})`, files.length ? files.map((f, i) => [`${i + 1}. ${fieldOf(f)}`, f.name]) : [['', 'No attachments.']]]);
   if (a.notes) sections.push(['Notes', [['', a.notes]]]);
 
   const labelW = 170;
