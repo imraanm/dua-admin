@@ -197,19 +197,36 @@ const mrzCheck = (s) => [...s].reduce((t, ch, i) => t + (MRZ_VALUES[ch] ?? 0) * 
  * characters, so a zone is "found" by its shape and "valid" when its check digits add up.
  */
 export function findMrz(text) {
-  const lines = String(text || '').split('\n').map((l) => l.replace(/\s+/g, '').replace(/[«‹]/g, '<').toUpperCase()).filter((l) => l.length >= 30 && (l.match(/</g) || []).length >= 3);
+  const all = String(text || '').split('\n').map((l) => l.replace(/\s+/g, '').replace(/[«‹]/g, '<').toUpperCase());
+  const lines = all.filter((l) => l.length >= 30 && (l.match(/</g) || []).length >= 3);
+  // Line 2 has no <<< when the passport fills its optional data field, so any long line may be it
+  const long = all.filter((l) => l.length >= 30);
   if (!lines.length) return { found: false };
   // Line 2: document number, check digit, nationality, date of birth + check, sex, expiry + check. OCR reads the
   // OCR-B font's 0 as O now and then, so digits are compared with O read as 0.
   // (OCR sometimes drops the first character, e.g. reading the L of L898902C3 as a bar: the zone is still found.)
-  const m = lines.map((l) => /([A-Z0-9<]{8,9})([0-9O])([A-Z0<]{3})([0-9O]{7})([MF<X])([0-9O]{7})/.exec(l.replace(/[^A-Z0-9<]/g, ''))).find(Boolean);
-  const line1 = lines.find((l) => /^P[A-Z<][A-Z<]{3}/.test(l)) || null;
-  if (!m) return { found: true, valid: false, line1 };
+  const LINE2 = /([A-Z0-9<]{8,9})([0-9O])([A-Z0<]{3})([0-9O]{7})([MF<X])([0-9O]{7})/;
   const num = (x) => x.replace(/O/g, '0');
-  const number = m[1];
-  const valid = number.length === 9 && String(mrzCheck(number)) === num(m[2])
+  const check = (m) => m[1].length === 9 && [m[1], num(m[1])].some((n) => String(mrzCheck(n)) === num(m[2]))
     && String(mrzCheck(num(m[4].slice(0, 6)))) === num(m[4][6]) && String(mrzCheck(num(m[6].slice(0, 6)))) === num(m[6][6]);
-  return { found: true, valid, number: number.replace(/<+$/, ''), line1 };
+  // A number that also adds up with every O read as 0 is shown that way (B0003… rather than BO0O3…)
+  const tidy = (m) => { const n = m[1].replace(/<+$/, ''); return String(mrzCheck(num(m[1]))) === num(m[2]) ? num(n) : n; };
+  const line1 = lines.find((l) => /^P[A-Z<][A-Z<]{3}/.test(l)) || null;
+  let first = null;
+  for (const raw of long) {
+    const l = raw.replace(/[^A-Z0-9<]/g, '');
+    const m = LINE2.exec(l);
+    if (!m) continue;
+    if (check(m)) return { found: true, valid: true, number: tidy(m), line1 };
+    first = first || m;
+    // OCR sometimes reads one character of the number twice ("BO0O0375547" for "B000375547"): try without each one
+    for (let i = 0; i < Math.min(11, l.length); i++) {
+      const fixed = LINE2.exec(l.slice(0, i) + l.slice(i + 1));
+      if (fixed && fixed.index === 0 && check(fixed)) return { found: true, valid: true, number: tidy(fixed), line1 };
+    }
+  }
+  if (!first) return { found: true, valid: false, line1 };
+  return { found: true, valid: false, number: first[1].replace(/<+$/, ''), line1 };
 }
 
 /** A valid South African ID number (13 digits, Luhn) in the text, if any. */

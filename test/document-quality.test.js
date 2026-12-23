@@ -184,6 +184,10 @@ test('reads a passport code line, allowing for OCR mistakes', () => {
   const misread = q.findMrz('P<UTOERIKSSON<<ANNA<MARIA<<<<<<<LSsssss\n| 898902C36UT07408122F1204159ZE184226B<<<<<10');
   assert.deepEqual([misread.found, misread.valid], [true, false]);
   assert.equal(q.findMrz('PASSPORT\nERIKSSON').found, false);
+  // Line 2 without <<< (the optional data field is full), and with one character of the number read twice
+  const L1 = 'P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<';
+  assert.equal(q.findMrz(`${L1}\nL898902C36UTO7408122F1204159ZE1842260000010`).number, 'L898902C3');
+  assert.equal(q.findMrz(`${L1}\nL8988902C36UTO7408122F1204159ZE1842260000010`).number, 'L898902C3');
 });
 
 /* ---------- the round trip ---------- */
