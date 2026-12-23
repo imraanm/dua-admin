@@ -37,6 +37,7 @@ import { localDate } from '../time.js';
 import { randomToken } from '../security.js';
 import * as intake from './enrollment-mail.js';
 import * as quality from './enrollment-docquality.js';
+import { applicationPdf } from './enrollment-print.js';
 
 export const STATUSES = [
   { key: 'awaiting_processing', label: 'Awaiting processing' },
@@ -197,6 +198,7 @@ const shape = (a, { full = false } = {}) => ({
     arrived: a.arrived_at ? { at: a.arrived_at, by: person(a.arrived_by, a.arrived_by_name) } : null,
     visaDocument: fileInfo(latestFile('visa', a.id)),
     formFields: a.fields ? JSON.parse(a.fields) : null,
+    locked: fromForm(a), // the applicant's details came from the website form: they can't be changed
     formFileLinks: a.form_files ? JSON.parse(a.form_files) : {},
     applicationFiles: db.prepare("SELECT * FROM enrollment_files WHERE kind = 'application' AND application_id = ? AND active = 1 ORDER BY id").all(a.id).map(fileInfo),
     documentCheck: documentCheckState(a),
@@ -635,6 +637,9 @@ function readInput(b, creating) {
 }
 
 const TARGET = 'enrollment_application';
+/** Applications read from the website form: what the applicant sent can't be changed (staff notes can). */
+const fromForm = (a) => !!a.fields;
+const FORM_FIELDS = ['applicantName', 'email', 'phone'];
 
 /* ---------- module ---------- */
 
@@ -1010,6 +1015,17 @@ export default {
       res.json({ visaStatuses: VISA_STATUSES, application: shape(a, { full: true }), packDocuments: packDocuments().map(fileInfo), checks: activeChecks().map(checkShape), statuses: STATUSES });
     });
 
+    /** One PDF of the application's details and all its attachments, to print. */
+    r.get('/:id/print.pdf', async (req, res) => {
+      const a = load(req);
+      const files = db.prepare("SELECT * FROM enrollment_files WHERE kind = 'application' AND application_id = ? AND active = 1 ORDER BY id").all(a.id);
+      const pdf = await applicationPdf(shape(a, { full: true }), files, filesDir());
+      const name = `${(a.application_number || a.reference)} ${a.applicant_name}`.replace(/[\\/:*?"<>|]+/g, ' ').trim();
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `${req.query.download ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(name)}.pdf`);
+      res.send(pdf);
+    });
+
     r.get('/:id/history', (req, res) => {
       const a = load(req);
       const entries = db.prepare(`SELECT id, at, actor_label, action, details FROM audit_log WHERE target_type = ? AND target_id = ? ORDER BY id DESC`).all(TARGET, String(a.id));
@@ -1043,6 +1059,7 @@ export default {
       const a = load(req);
       if (a.status !== 'awaiting_processing') throw httpError(409, 'Only applications awaiting processing can be edited.');
       const v = readInput(req.body || {}, false);
+      if (fromForm(a)) for (const k of FORM_FIELDS) if (k in v && (a[FIELDS[k].col] ?? null) !== (v[k] ?? null)) throw httpError(409, 'The applicant’s details came from the application email and can’t be changed.');
       const changes = {};
       for (const [k, val] of Object.entries(v)) {
         const col = FIELDS[k].col;

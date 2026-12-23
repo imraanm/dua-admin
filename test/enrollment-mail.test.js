@@ -264,3 +264,28 @@ test('an email the app couldn’t read before becomes an application once it can
   assert.equal(a.formFields.Country, 'Malawi');
   assert.equal(a.applicationFiles[0].name, 'passport.pdf');
 });
+
+test('details from the application email can’t be changed; staff notes can', async () => {
+  const { applications: [w] } = await call('GET', '/apps/enrollment?q=yusuf.testman');
+  const a = (await call('GET', `/apps/enrollment/${w.id}`)).application;
+  assert.equal(a.locked, true);
+  assert.equal((await call('PATCH', `/apps/enrollment/${w.id}`, { applicantName: 'Someone Else' })).status, 409);
+  assert.equal((await call('PATCH', `/apps/enrollment/${w.id}`, { phone: '000' })).status, 409);
+  const saved = (await call('PATCH', `/apps/enrollment/${w.id}`, { notes: 'Called the applicant.', applicantName: a.applicantName })).application;
+  assert.equal(saved.notes, 'Called the applicant.');
+  assert.equal(saved.applicantName, 'Yusuf Testman');
+});
+
+test('one PDF holds the application’s details and every attachment, ready to print', async () => {
+  const { applications: [w] } = await call('GET', '/apps/enrollment?q=yusuf.testman');
+  const res = await fetch(`${BASE}/api/apps/enrollment/${w.id}/print.pdf`, { headers: { Cookie: cookie } });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/pdf');
+  const buf = Buffer.from(await res.arrayBuffer());
+  assert.equal(buf.subarray(0, 5).toString(), '%PDF-');
+  const { PDFDocument } = await import('pdf-lib');
+  const doc = await PDFDocument.load(buf);
+  // the details, then one page for each of the two attachments (test files that aren't real PDFs get a note page)
+  assert.ok(doc.getPageCount() >= 3, `pages: ${doc.getPageCount()}`);
+  assert.equal((await fetch(`${BASE}/api/apps/enrollment/${w.id}/print.pdf`)).status, 401);
+});

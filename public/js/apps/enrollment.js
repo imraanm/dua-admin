@@ -199,6 +199,46 @@ const detailsForm = (a, disabled = false) => html`
     <label class="block sm:col-span-2"><span class="label">Notes <span class="opt">(optional)</span></span><textarea name="notes" class="input" rows="3" maxlength="5000" ${disabled ? 'disabled' : ''}>${a.notes || ''}</textarea></label>
   </div>`;
 
+/* ---------- the application's details, in cards ---------- */
+
+/** Which card a form answer goes in (anything else is a biographic detail). */
+function cardOf(label) {
+  if (/^parent\s*\/?\s*guardian/i.test(label)) return 'parent';
+  if (/liable for (the )?payment|payment of fees/i.test(label)) return 'fees';
+  if (/course|hafi[zd]|qur'?aa?n|quraan|proficiency|previous|institut|report card|academic|madrasah|reason for selecting|aalim|aalimah|studies/i.test(label)) return 'academic';
+  return 'bio';
+}
+const CARDS = [['bio', 'Biographic details'], ['parent', 'Parent/Guardian details'], ['academic', 'Academic details'], ['fees', 'Liability for payment of fees']];
+
+const subCard = (title, body) => html`
+  <div class="rounded-lg border border-slate-200 p-4">
+    <h3 class="mb-3 text-sm font-semibold text-slate-900">${title}</h3>
+    ${body}
+  </div>`;
+const answer = (label, value, extra = '', wide = false) => html`
+  <div class="${wide ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${label}</dt><dd class="text-slate-900 break-words">${value}${extra}</dd></div>`;
+
+function detailCards(a, canEdit) {
+  const groups = { bio: [], parent: [], academic: [], fees: [] };
+  for (const [k, v] of Object.entries(a.formFields || {})) {
+    groups[cardOf(k)].push(answer(k, formValue(v, a), numberDocType(k) ? fieldCheck(a, 'number', numberDocType(k)) : '', String(v).length > 60));
+  }
+  // The applicant's name, email and phone open the biographic details (as a form when they can still be edited)
+  if (a.locked || !canEdit) {
+    groups.bio.unshift(
+      answer('Applicant name', a.applicantName, fieldCheck(a, 'name'), true),
+      answer('Email', a.email || '—'), answer('Phone', a.phone || '—'),
+      answer('Received on', fmtDate(a.receivedOn)), answer('Logged by', a.createdBy?.name || 'Mail intake'),
+    );
+  }
+  const dl = (rows) => html`<dl class="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${rows}</dl>`;
+  const cards = CARDS.filter(([key]) => groups[key].length).map(([key, title]) => subCard(title, dl(groups[key])));
+  cards.push(subCard(`All attachments${a.applicationFiles.length ? ` (${a.applicationFiles.length})` : ''}`, a.applicationFiles.length
+    ? html`<ul class="space-y-1 text-sm">${a.applicationFiles.map((f) => html`<li>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</li>`)}</ul>`
+    : html`<p class="text-sm text-slate-500">No attachments.</p>`));
+  return cards;
+}
+
 /* ---------- one application ---------- */
 
 const section = (title, body, extra = '') => html`
@@ -363,7 +403,10 @@ async function detailView(el, ctx, id) {
           ${a.applicationNumber ? html`<span>Application <span class="font-mono text-slate-800">${a.applicationNumber}</span></span>` : ''}
           <span class="font-mono text-xs">${a.reference}</span> <span>Received ${fmtDate(a.receivedOn)}</span></p>
       </div>
-      ${ctx.can('enrollment.delete') ? html`<button data-action="delete" class="btn btn-secondary hover:text-rose-600">${icon('trash', 'size-4')} Delete</button>` : ''}
+      <div class="flex flex-wrap gap-2">
+        <a href="/api/apps/enrollment/${a.id}/print.pdf" target="_blank" rel="noopener" class="btn btn-secondary" title="One PDF of the details and all attachments, to print">${icon('printer', 'size-4')} PDF for printing</a>
+        ${ctx.can('enrollment.delete') ? html`<button data-action="delete" class="btn btn-secondary hover:text-rose-600">${icon('trash', 'size-4')} Delete</button>` : ''}
+      </div>
     </div>
     ${a.returned && a.status === 'awaiting_processing' ? html`
       <div class="mb-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
@@ -372,25 +415,16 @@ async function detailView(el, ctx, id) {
       </div>` : ''}
     <div class="grid grid-cols-1 gap-4 lg:grid-cols-3">
       <div class="space-y-4 lg:col-span-2">
-        ${section('Application details', html`${canEdit ? html`
-          <form id="details-form" class="space-y-4" novalidate>${detailsForm(a)}
+        ${section('Application details', html`
+          ${a.mail ? html`<p class="mb-4 text-sm text-slate-500">Received ${fmtDateTime(a.mail.received_at)}${a.mail.from_addr ? ` from ${a.mail.from_addr}` : ''}${a.mail.subject ? html` · <span class="text-slate-700">${a.mail.subject}</span>` : ''}</p>` : ''}
+          ${a.locked ? html`<p class="mb-4 text-xs text-slate-500">${icon('lock', 'size-3.5 inline -mt-0.5')} These details came from the application email and can’t be changed.</p>` : ''}
+          <div class="space-y-4">${detailCards(a, canEdit)}</div>
+          ${canEdit ? html`
+          <form id="details-form" class="mt-4 space-y-4 border-t border-slate-200 pt-4" novalidate>${a.locked ? html`
+            <label class="block"><span class="label">Notes <span class="opt">(for staff; optional)</span></span><textarea name="notes" class="input" rows="3" maxlength="5000">${a.notes || ''}</textarea></label>` : detailsForm(a)}
             <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
-            <div class="flex justify-end"><button class="btn btn-secondary" type="submit">Save details</button></div>
-          </form>` : html`
-          <dl class="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">
-            ${fieldCheck(a, 'name') ? html`<div class="sm:col-span-2"><dt class="text-slate-500">Applicant name</dt><dd>${a.applicantName}${fieldCheck(a, 'name')}</dd></div>` : ''}
-            <div><dt class="text-slate-500">Email</dt><dd>${a.email || '—'}</dd></div>
-            <div><dt class="text-slate-500">Phone</dt><dd>${a.phone || '—'}</dd></div>
-            <div><dt class="text-slate-500">Received on</dt><dd>${fmtDate(a.receivedOn)}</dd></div>
-            <div><dt class="text-slate-500">Logged by</dt><dd>${a.createdBy?.name || 'System'}</dd></div>
-            ${a.notes ? html`<div class="sm:col-span-2"><dt class="text-slate-500">Notes</dt><dd class="whitespace-pre-line">${a.notes}</dd></div>` : ''}
-          </dl>`}
-        ${a.source === 'email' || a.formFields || a.applicationFiles.length ? html`
-          <div class="mt-5 border-t border-slate-200 pt-5">
-          ${a.mail ? html`<p class="text-sm text-slate-500">Received ${fmtDateTime(a.mail.received_at)}${a.mail.from_addr ? ` from ${a.mail.from_addr}` : ''}${a.mail.subject ? html` · <span class="text-slate-700">${a.mail.subject}</span>` : ''}</p>` : ''}
-          ${a.formFields && Object.keys(a.formFields).length ? html`<dl class="mt-3 grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${Object.entries(a.formFields).map(([k, v]) => html`
-            <div class="${String(v).length > 60 ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${k}</dt><dd class="text-slate-900">${formValue(v, a)}${numberDocType(k) ? fieldCheck(a, 'number', numberDocType(k)) : ''}</dd></div>`)}</dl>` : ''}
-          ${a.applicationFiles.length ? html`<div class="mt-4"><p class="text-sm text-slate-500">Attachments</p><ul class="mt-1 space-y-1 text-sm">${a.applicationFiles.map((f) => html`<li>${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</li>`)}</ul></div>` : ''}</div>` : ''}`)}
+            <div class="flex justify-end"><button class="btn btn-secondary" type="submit">${a.locked ? 'Save notes' : 'Save details'}</button></div>
+          </form>` : a.notes ? html`<div class="mt-4 border-t border-slate-200 pt-4 text-sm"><p class="text-slate-500">Notes</p><p class="whitespace-pre-line">${a.notes}</p></div>` : ''}`)}
         ${a.documentCheck && (a.documentCheck.documents.length || a.source === 'email') ? section('ID and passport copies', documentQualityBody(a, ctx), a.documentCheck.unclear ? 'ring-1 ring-rose-200' : '') : ''}
         ${section('1. Verification (Application Coordinator)', verificationBody, canVerify ? 'ring-2 ring-brand-200' : '')}
         ${section('2. Approval (Approver)', decisionBody, canDecide ? 'ring-2 ring-brand-200' : '')}
@@ -424,7 +458,7 @@ async function detailView(el, ctx, id) {
   $('#details-form', el)?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const f = e.target;
-    const body = Object.fromEntries(['applicantName', 'email', 'phone', 'notes'].map((k) => [k, f[k].value]));
+    const body = Object.fromEntries(['applicantName', 'email', 'phone', 'notes'].filter((k) => f[k]).map((k) => [k, f[k].value]));
     if (await submitting(f, () => api.patch(`/apps/enrollment/${id}`, body))) { toast('Details saved.'); reload(); }
   });
 

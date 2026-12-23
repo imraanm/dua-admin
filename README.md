@@ -125,7 +125,14 @@ Settings in `.env`: `ENROLLMENT_IMAP_HOST`, `_PORT` (993), `_SECURE` (true), `_U
 `_PROCESSED` (Processed; empty = leave mails in place), `_INTERVAL_SECONDS` (120). It reads the website's "Student Enrollment on Website" form
 (Drupal Webform): First Name + Surname, Email Address and Contact Number fill the application, and every other answer
 (Nationality, ID Number, Course Selection, the uploaded documents' links and so on) is shown on it as written. The labels
-are in `server/apps/enrollment-mail.js` (`LABELS`).
+are in `server/apps/enrollment-mail.js` (`LABELS`). Emails under Needs attention are read again on every check, so one
+an older version couldn't read becomes an application once it can.
+
+**Reading an application.** What came from the website form can't be changed (only the staff notes can). The answers
+are grouped into Biographic details, Parent/Guardian details, Academic details, Liability for payment of fees and All
+attachments (`cardOf` in `server/apps/enrollment-print.js` and `public/js/apps/enrollment.js`); medical and other
+personal answers go under Biographic details. **PDF for printing** makes one PDF of the details followed by every
+attachment (PDF pages as they are, photos one per page; a file that can't be added gets a page naming it).
 
 **ID and passport copies.** When an application comes in, its ID and passport copies (a form answer such as
 "ID Copy" or "Passport", or a file named like one) are checked for blur (variance of the Laplacian), size, and readable
