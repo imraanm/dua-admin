@@ -157,7 +157,8 @@ const SAMPLE_CHECKS = [
   ['Letter of recommendation verified', 'The letter of recommendation is uploaded and in order.', 'Letter of recommendation, Parent/Guardian Character Reference'],
 ];
 // Answered on the name and number themselves now (what the copy shows, and Mark as not valid): kept, but switched off
-const RETIRED_CHECKS = ['Name and surname match the documents', 'ID or passport number matches'];
+// The letter and academic records are verified on their answers too (Mark as not valid on the upload)
+const RETIRED_CHECKS = ['Name and surname match the documents', 'ID or passport number matches', 'Letter of recommendation verified', 'Previous academic records verified'];
 const docList = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
 const checkShape = (c) => ({ id: c.id, label: c.label, description: c.description, documents: docList(c.documents) });
 const PLACEHOLDER_CHECKS = ['Applicant details are complete', 'Required documents are attached', 'Applicant meets the entry requirements'];
@@ -799,6 +800,12 @@ export default {
   upgrades: [
     {
       // The name and number are now checked on the answers themselves (the copy's reading, and Mark as not valid)
+      id: 'enrollment-retire-letter-academic-checks',
+      run() {
+        db.prepare(`UPDATE enrollment_checks SET active = 0 WHERE label IN (${RETIRED_CHECKS.map(() => '?').join(',')})`).run(...RETIRED_CHECKS);
+      },
+    },
+    {
       id: 'enrollment-retire-name-number-checks',
       run() {
         db.prepare(`UPDATE enrollment_checks SET active = 0 WHERE label IN (${RETIRED_CHECKS.map(() => '?').join(',')})`).run(...RETIRED_CHECKS);
@@ -1093,7 +1100,7 @@ export default {
       if (a.status !== 'awaiting_processing') throw httpError(409, 'This application has already been verified.');
       const answers = req.body?.checks || {};
       const checks = activeChecks();
-      if (!checks.length) throw httpError(400, 'There are no checks set up. Ask an administrator to add them under Enrollment → Settings.');
+      // (with no checks set up, the answers marked as not valid decide)
       const results = checks.map((c) => {
         const v = answers[c.id];
         if (v !== true && v !== false) throw httpError(400, `Answer every check: “${c.label}” is not answered.`);

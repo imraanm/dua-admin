@@ -211,7 +211,7 @@ test('the mailbox check logs applications, skips duplicates and lists the rest a
   const wd = await call('GET', `/apps/enrollment/${w.applications[0].id}`);
   const wa = wd.application;
   // Each check lists the form answers and documents to show under it
-  assert.deepEqual(wd.checks.map((c) => c.documents), [['Previous Studies', 'Previous Institute', 'Previous Institues', 'Number of Previous Institutes', 'Institute', 'Number of Report cards', 'Report Card'], ['Letter of recommendation', 'Parent/Guardian Character Reference']]);
+  assert.deepEqual(wd.checks, []); // the answers themselves are verified (Mark as not valid), not separate checks
   assert.equal(wa.receivedOn, '2026-12-08');
   assert.equal(wa.formFields['Course Selection'], 'Ifta');
   assert.deepEqual(wa.applicationFiles.map((x) => x.name), ['id-copy.png', 'report-card.pdf']);
@@ -294,10 +294,18 @@ test('answers marked as not valid fail verification and are listed in the email 
   const { applications: [w] } = await call('GET', '/apps/enrollment?q=yusuf.testman');
   const { checks } = await call('GET', `/apps/enrollment/${w.id}`);
   const all = Object.fromEntries(checks.map((c) => [c.id, true]));
+  assert.equal(checks.length, 0);
   assert.equal((await call('POST', `/apps/enrollment/${w.id}/verify`, { checks: all, flags: [{ field: 'Made-up field' }] })).status, 400);
   const r = await call('POST', `/apps/enrollment/${w.id}/verify`, { checks: all, flags: [{ field: 'Nationality', reason: 'Not a country' }, { field: 'Applicant name' }] });
   assert.equal(r.application.status, 'failed_validation');
   assert.deepEqual(r.application.verification.flags, [{ field: 'Nationality', reason: 'Not a country' }, { field: 'Applicant name', reason: null }]);
   const mailBody = r.application.emails.find((m) => m.kind === 'failed_validation').body;
   assert.match(mailBody, /- Nationality: Not a country\n- Applicant name is not valid/);
+});
+
+test('with nothing marked as not valid, verifying passes without any checks', async () => {
+  const { applications: [m] } = await call('GET', '/apps/enrollment?q=Musa');
+  const r = await call('POST', `/apps/enrollment/${m.id}/verify`, { checks: {} });
+  assert.equal(r.application.status, 'awaiting_approval');
+  assert.match(r.application.applicationNumber, /^\d{4}-\d{4}$/);
 });

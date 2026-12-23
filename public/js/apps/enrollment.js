@@ -53,27 +53,23 @@ const fileLink = (f) => html`<a href="/api/apps/enrollment/files/${f.id}" class=
 const DOC_LABEL = { id: 'ID copy', passport: 'Passport copy' };
 const VERDICT = { good: ['Clear', 'green'], poor: ['Unclear', 'red'], unchecked: ['Couldn’t check', 'amber'] };
 const qualityBadge = (q) => (q ? badge(...VERDICT[q.verdict]) : badge('Not checked yet', 'gray'));
-function documentQualityBody(a, ctx) {
-  const dc = a.documentCheck;
-  const canAct = ctx.can('enrollment.validate');
-  if (!dc.documents.length) {
-    return html`<p class="text-sm text-slate-500">${dc.running ? 'Checking…' : 'No ID or passport copy was found on this application (files are recognised by a form answer such as “ID Copy” or “Passport”, or a file name with “ID” or “passport” in it).'}</p>`;
-  }
+/** What the app found on one ID or passport copy: clear or not, what it read, and Check again. */
+function copyQuality(f, ctx, { link = true } = {}) {
+  const q = f.quality;
   return html`
-    ${dc.unclear ? html`<div class="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">${icon('alert', 'size-4 inline -mt-0.5')}
-      ${dc.unclear === 1 ? 'One copy is' : `${dc.unclear} copies are`} blurry or hard to read. Check ${dc.unclear === 1 ? 'it' : 'them'} carefully before verifying.</div>` : ''}
-    ${dc.mismatches ? html`<div class="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">${icon('alert', 'size-4 inline -mt-0.5')}
-      The name or number read from ${dc.mismatches === 1 ? 'one copy' : `${dc.mismatches} copies`} may not match the form. See the lines under the name and number above.</div>` : ''}
-    <ul class="divide-y divide-slate-100">${dc.documents.map((f) => html`
-      <li class="py-2 first:pt-0 last:pb-0 text-sm">
-        <div class="flex flex-wrap items-center gap-2"><span class="font-medium">${DOC_LABEL[f.docType]}</span>${qualityBadge(f.quality)}</div>
-        <div class="mt-0.5">${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</div>
-        ${f.quality?.problems?.length ? html`<ul class="mt-1 list-disc pl-5 text-xs text-rose-700">${f.quality.problems.map((p) => html`<li>${p}</li>`)}</ul>` : ''}
-        ${f.quality && f.quality.verdict !== 'unchecked' ? html`<p class="mt-1 text-xs text-slate-500">${f.quality.width} × ${f.quality.height} px · sharpness ${f.quality.sharpness} · ${f.quality.readableWords ?? '?'} words read${f.quality.mrz?.found ? ` · passport code line found${f.quality.mrz.valid ? ' and valid' : ''}` : ''}${f.quality.idNumber ? ` · ID number ${f.quality.idNumber} read` : ''}${f.quality.numberOnCopy === true ? ' · the number on the form appears on the copy' : f.quality.numberMatch?.verdict === 'mismatch' ? ` · the copy shows ${f.quality.numberMatch.read}, not the number on the form` : f.quality.numberOnCopy === false ? ' · the number on the form couldn’t be found on the copy (check by eye)' : ''}</p>` : ''}
-      </li>`)}</ul>
-    ${canAct ? html`<div class="mt-3 flex flex-wrap gap-2">
-      <button type="button" data-doc-action="check" class="btn btn-ghost">${icon('refresh', 'size-4')} Check again</button></div>` : ''}`;
+    <div class="mt-1.5 text-xs">
+      <div class="flex flex-wrap items-center gap-2"><span class="text-slate-500">Copy check:</span>${qualityBadge(q)}
+        ${ctx.can('enrollment.validate') ? html`<button type="button" data-doc-action="check" class="inline-flex items-center gap-1 text-slate-500 hover:text-slate-800">${icon('refresh', 'size-3.5')} Check again</button>` : ''}</div>
+      ${link ? html`<div class="mt-0.5">${icon('paperclip', 'size-3.5 inline text-slate-400')} ${fileLink(f)}</div>` : ''}
+      ${q?.problems?.length ? html`<ul class="mt-1 list-disc pl-5 text-rose-700">${q.problems.map((p) => html`<li>${p}</li>`)}</ul>` : ''}
+      ${q && q.verdict !== 'unchecked' ? html`<p class="mt-0.5 text-slate-500">${q.width} × ${q.height} px · sharpness ${q.sharpness} · ${q.readableWords ?? '?'} words read${q.mrz?.found ? ` · passport code line found${q.mrz.valid ? ' and valid' : ''}` : ''}${q.idNumber ? ` · ID number ${q.idNumber} read` : ''}</p>` : ''}
+    </div>`;
 }
+/** The copies a file answer ("ID Copy", "Passport Copy") links to. */
+const copiesOf = (a, value) => {
+  const ids = [...String(value).matchAll(/\((https:[^)\s]+)\)/g)].map((m) => a.formFileLinks?.[m[1]]).filter(Boolean);
+  return (a.documentCheck?.documents || []).filter((d) => ids.includes(d.id));
+};
 
 const localToday = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const status = (a) => statusBadge(a.statusLabel, TONE[a.status]);
@@ -305,8 +301,12 @@ const checksBlock = (rows, canVerify) => (rows.length ? html`
 
 function detailCards(a, canEdit, { checks = [], canVerify = false, ctx } = {}) {
   const groups = { bio: [], parent: [], academic: [], fees: [] };
+  const shown = new Set(); // ID and passport copies shown under their answer
   for (const [k, v] of Object.entries(a.formFields || {})) {
-    groups[cardOf(k)].push(answer(k, formValue(v, a), numberDocType(k) ? fieldCheck(a, 'number', numberDocType(k)) : '', String(v).length > 60, { a, canVerify: canVerify && a.locked, raw: v }));
+    const copies = copiesOf(a, v);
+    copies.forEach((d) => shown.add(d.id));
+    const extra = html`${numberDocType(k) ? fieldCheck(a, 'number', numberDocType(k)) : ''}${copies.map((d) => copyQuality(d, ctx, { link: false }))}`;
+    groups[cardOf(k)].push(answer(k, formValue(v, a), extra, String(v).length > 60, { a, canVerify: canVerify && a.locked, raw: v }));
   }
   // The applicant's name, email and phone open the biographic details (as a form when they can still be edited)
   if (a.locked || !canEdit) {
@@ -322,11 +322,13 @@ function detailCards(a, canEdit, { checks = [], canVerify = false, ctx } = {}) {
     : v ? v.checks.map((r) => { const c = checks.find((x) => x.id === r.id); return { c: c || { id: r.id, label: r.label }, result: r, card: c ? checkCard(c) : null }; }) : [];
   const rowsFor = (key) => items.filter((x) => x.card === key).map((x) => checkRow(x.c, { canVerify, result: x.result }));
   // The ID and passport copy check sits with the biographic details
-  const copies = a.documentCheck && (a.documentCheck.documents.length || a.source === 'email') ? html`
-    <div class="mt-4 rounded-lg border ${a.documentCheck.unclear ? 'border-rose-200' : 'border-slate-200'} p-3">
+  // Copies that aren't the answer to a form question (an attachment named "passport.pdf") are listed on their own
+  const others = (a.documentCheck?.documents || []).filter((d) => !shown.has(d.id));
+  const copies = others.length ? html`
+    <div class="mt-4 rounded-lg border border-slate-200 p-3">
       <p class="mb-2 text-xs font-semibold tracking-wide text-slate-500 uppercase">ID and passport copies</p>
-      ${documentQualityBody(a, ctx)}
-    </div>` : '';
+      ${others.map((d) => html`<div class="text-sm"><span class="font-medium">${DOC_LABEL[d.docType]}</span>${copyQuality(d, ctx)}</div>`)}
+    </div>` : a.documentCheck?.running ? html`<p class="mt-3 text-xs text-slate-500">Checking the ID and passport copies…</p>` : '';
   const cards = CARDS.filter(([key]) => groups[key].length || rowsFor(key).length)
     .map(([key, title]) => subCard(title, html`${groups[key].length ? dl(groups[key]) : ''}${key === 'bio' ? copies : ''}${checksBlock(rowsFor(key), canVerify)}`));
   a._otherChecks = items.filter((x) => !x.card).map((x) => checkRow(x.c, { canVerify, result: x.result }));
@@ -394,9 +396,9 @@ async function detailView(el, ctx, id) {
   // Verification: each check is answered in the card it is about (above); this is where it is submitted
   const verificationFooter = () => (canVerify ? html`
     <form id="verify-form" class="space-y-4" novalidate>
-      <p class="text-sm text-slate-600">Mark each verification point in the cards above as fine or not, and mark any answer that isn’t valid. If anything is not fine or not valid, the application fails verification and the applicant is emailed to re-apply, with the answers to correct listed.</p>
+      <p class="text-sm text-slate-600">${checks.length ? 'Mark each verification point in the cards above as fine or not, and mark' : 'Read each answer and upload above, and mark'} any that isn’t valid. If anything is marked, the application fails verification and the applicant is emailed to re-apply, with the answers to correct listed. Otherwise it is verified and sent for approval.</p>
       ${checksBlock(a._otherChecks, true)}
-      <label class="block"><span class="label">Note <span class="opt">(required if a check is not fine and no answer is marked; included in the email to the applicant)</span></span><textarea name="note" class="input" rows="3" maxlength="2000"></textarea></label>
+      <label class="block"><span class="label">Note <span class="opt">(optional; included in the email to the applicant)</span></span><textarea name="note" class="input" rows="3" maxlength="2000"></textarea></label>
       <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
       <div class="flex justify-end"><button type="submit" class="btn btn-primary">Submit verification</button></div>
     </form>` : v ? html`

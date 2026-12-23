@@ -248,8 +248,11 @@ test('the coordinator logs an application; it awaits processing with an intake r
 });
 
 test('verification: every check must be answered; all fine → numbered and awaiting approval', async () => {
+  // The built-in checks are switched off (the answers are verified one by one); an administrator can add checks
+  assert.equal((await coord.get(`/apps/enrollment/${appId}`)).checks.length, 0);
+  for (const label of ['Documents are in order', 'Entry requirements are met']) assert.equal((await admin.post('/apps/enrollment/settings/checks', { label })).status, 201);
   const { checks } = await coord.get(`/apps/enrollment/${appId}`);
-  assert.ok(checks.length >= 2);
+  assert.equal(checks.length, 2);
   assert.equal((await appr.post(`/apps/enrollment/${appId}/verify`, { checks: {} })).status, 403);
   assert.equal((await coord.post(`/apps/enrollment/${appId}/verify`, { checks: { [checks[0].id]: true } })).status, 400);
   const all = Object.fromEntries(checks.map((c) => [c.id, true]));
