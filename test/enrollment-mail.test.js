@@ -289,3 +289,15 @@ test('one PDF holds the application’s details and every attachment, ready to p
   assert.ok(doc.getPageCount() >= 3, `pages: ${doc.getPageCount()}`);
   assert.equal((await fetch(`${BASE}/api/apps/enrollment/${w.id}/print.pdf`)).status, 401);
 });
+
+test('answers marked as not valid fail verification and are listed in the email to the applicant', async () => {
+  const { applications: [w] } = await call('GET', '/apps/enrollment?q=yusuf.testman');
+  const { checks } = await call('GET', `/apps/enrollment/${w.id}`);
+  const all = Object.fromEntries(checks.map((c) => [c.id, true]));
+  assert.equal((await call('POST', `/apps/enrollment/${w.id}/verify`, { checks: all, flags: [{ field: 'Made-up field' }] })).status, 400);
+  const r = await call('POST', `/apps/enrollment/${w.id}/verify`, { checks: all, flags: [{ field: 'Nationality', reason: 'Not a country' }, { field: 'Applicant name' }] });
+  assert.equal(r.application.status, 'failed_validation');
+  assert.deepEqual(r.application.verification.flags, [{ field: 'Nationality', reason: 'Not a country' }, { field: 'Applicant name', reason: null }]);
+  const mailBody = r.application.emails.find((m) => m.kind === 'failed_validation').body;
+  assert.match(mailBody, /- Nationality: Not a country\n- Applicant name is not valid/);
+});

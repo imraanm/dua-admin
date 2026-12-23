@@ -179,8 +179,99 @@ const subCard = (title, body) => html`
     <h3 class="mb-3 text-sm font-semibold text-slate-900">${title}</h3>
     ${body}
   </div>`;
-const answer = (label, value, extra = '', wide = false) => html`
-  <div class="${wide ? 'sm:col-span-2' : ''}"><dt class="text-slate-500">${label}</dt><dd class="text-slate-900 break-words">${value}${extra}</dd></div>`;
+/* ---------- answers that look wrong ---------- */
+
+// A hint only: the coordinator decides whether an answer is valid
+const LETTERS = /[a-z]/i;
+/** A word that doesn't look like a word: no vowel (y counts in longer words), or five consonants in a row. */
+/** Typed by repeating a few keys ("rwerwerew", "645645645") or along a keyboard row ("asdf"). */
+const repetitive = (s) => {
+  const x = s.toLowerCase();
+  if (x.length < 6) return false;
+  const runs = [...x.matchAll(/(.{2,3})\1+/g)].map((m) => m[0].length);
+  if (runs.length && Math.max(...runs) / x.length >= 2 / 3) return true;
+  return /qwer|asdf|sdfg|dfgh|zxcv|xcvb/.test(x);
+};
+const oddWord = (w) => {
+  const x = w.toLowerCase().replace(/[^a-z]/g, '');
+  if (!x) return false;
+  return (!/[aeiou]/.test(x) && (!x.includes('y') || x.length < 3)) || /[^aeiouy]{5}/.test(x) || repetitive(x);
+};
+const luhn13 = (d) => { let sum = 0; for (let i = 0; i < 13; i++) { let v = Number(d[12 - i]); if (i % 2) { v *= 2; if (v > 9) v -= 9; } sum += v; } return sum % 10 === 0; };
+const ageFromSaId = (d) => {
+  const yy = Number(d.slice(0, 2)); const mm = Number(d.slice(2, 4)); const dd = Number(d.slice(4, 6));
+  const now = new Date(); const year = yy + (yy > now.getFullYear() % 100 ? 1900 : 2000);
+  const born = new Date(year, mm - 1, dd);
+  if (born.getMonth() !== mm - 1) return null;
+  let age = now.getFullYear() - year; if (now < new Date(now.getFullYear(), mm - 1, dd)) age--;
+  return age;
+};
+const countOf = (fields, re) => Object.keys(fields).filter((k) => re.test(k)).length;
+
+/** Why an answer looks wrong, or null. */
+function unusual(label, value, a) {
+  const v = String(value ?? '').trim();
+  if (!v || v === '—' || /\(https?:\/\//.test(v)) return null; // empty, or a file
+  const l = label.toLowerCase();
+  const fields = a.formFields || {};
+  const digits = v.replace(/\D/g, '');
+  if (/(^|\b)(name|surname|first name)$/.test(l) || l === 'applicant name' || /^full name/.test(l) || /guardian name$/.test(l)) {
+    if (/\d/.test(v)) return 'A name with numbers in it.';
+    const odd = v.split(/\s+/).filter(oddWord);
+    if (odd.length) return `${odd.map((w) => `“${w}”`).join(', ')} doesn’t look like a name.`;
+    if (v.replace(/[^a-z]/gi, '').length < 3) return 'Very short for a name.';
+    return null;
+  }
+  if (/e-?mail/.test(l)) return /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(v) ? null : 'This doesn’t look like an email address.';
+  if (/(contact number|phone|cell|mobile|telephone|whatsapp)/.test(l) && !LETTERS.test(v.replace(/ext/i, ''))) {
+    if (digits.length < 9 || digits.length > 15) return `${digits.length} digits: phone numbers usually have 10 to 13.`;
+    return repetitive(digits.replace(/^(\+?27|0)/, '')) ? 'The digits repeat, as if typed at random.' : null;
+  }
+  if (/\bid (number|no)\b/.test(l)) {
+    if (digits.length !== 13 || !luhn13(digits)) return 'This isn’t a valid South African ID number (13 digits).';
+    const age = ageFromSaId(digits); const typed = Number(fields.Age);
+    if (age != null && typed && Math.abs(age - typed) > 1) return `By this ID number the applicant is ${age}, but the form says ${typed}.`;
+    return null;
+  }
+  if (/passport (number|no)/.test(l)) return /^[A-Z0-9]{6,9}$/i.test(v.replace(/[\s-]/g, '')) ? null : 'Passport numbers are usually 6 to 9 letters and digits.';
+  if (/expiry/.test(l)) {
+    const m = /(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(v);
+    if (!m) return null;
+    const exp = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
+    const soon = new Date(); soon.setMonth(soon.getMonth() + 6);
+    return exp < new Date() ? 'This date has passed: the passport has expired.' : exp < soon ? 'The passport expires within 6 months.' : null;
+  }
+  if (l === 'age') { const n = Number(v); return !Number.isInteger(n) || n < 10 || n > 80 ? 'An unusual age.' : null; }
+  const counted = [[/^number of report cards/, /^Report Card \d+$/, 'report cards'], [/^number of previous institutes/, /^Institute Name \(\d+\)$/, 'institutes'],
+    [/^number of current\/previous students/, /^Full Name of Current\/Previous Student \(\d+\)$/, 'students']].find(([re]) => re.test(l));
+  if (counted) { const n = countOf(fields, counted[1]); return Number(v) !== n ? `The form says ${v}, but ${n} ${counted[2]} ${n === 1 ? 'is' : 'are'} filled in.` : null; }
+  if (/address|details|reason|institute name/.test(l) || v.split(/\s+/).length >= 3) {
+    const words = v.split(/\s+/).filter((w) => LETTERS.test(w));
+    const odd = words.filter(oddWord);
+    if (words.length && odd.length / words.length >= 0.3) return 'This looks like random letters.';
+  }
+  return null;
+}
+
+/**
+ * One answer. While the application is being verified, each answer can be marked as not valid (with an optional
+ * reason that goes into the email to the applicant), and an answer that looks wrong says why.
+ */
+function answer(label, value, extra = '', wide = false, { a, canVerify = false, raw = value } = {}) {
+  const flag = a?.verification?.flags?.find((f) => f.field === label);
+  const hint = a && a.status === 'awaiting_processing' ? unusual(label, raw, a) : null;
+  return html`
+  <div class="${wide ? 'sm:col-span-2' : ''} ${flag ? 'rounded-md bg-rose-50 p-2 -m-2' : ''}" data-flag-field="${canVerify ? label : ''}">
+    <dt class="text-slate-500">${label}</dt><dd class="text-slate-900 break-words">${value}${extra}</dd>
+    ${hint ? html`<p class="mt-1 text-xs text-amber-700">${icon('alert', 'size-3.5 inline -mt-0.5')} Looks unusual: ${hint}</p>` : ''}
+    ${flag ? html`<p class="mt-1 text-xs text-rose-700">${icon('x', 'size-3.5 inline -mt-0.5')} Marked as not valid${flag.reason ? `: ${flag.reason}` : ''}</p>` : ''}
+    ${canVerify ? html`
+      <button type="button" data-flag-toggle class="mt-1 text-xs text-slate-400 hover:text-rose-700">Mark as not valid</button>
+      <div data-flag-box class="mt-1 hidden">
+        <input data-flag-reason class="input py-1 text-xs" maxlength="300" placeholder="Why? (optional, included in the email to the applicant)">
+      </div>` : ''}
+  </div>`;
+}
 
 /** Which card a verification check belongs in: the card of the answers it looks at (Biographic when unsure). */
 function checkCard(c) {
@@ -215,13 +306,13 @@ const checksBlock = (rows, canVerify) => (rows.length ? html`
 function detailCards(a, canEdit, { checks = [], canVerify = false, ctx } = {}) {
   const groups = { bio: [], parent: [], academic: [], fees: [] };
   for (const [k, v] of Object.entries(a.formFields || {})) {
-    groups[cardOf(k)].push(answer(k, formValue(v, a), numberDocType(k) ? fieldCheck(a, 'number', numberDocType(k)) : '', String(v).length > 60));
+    groups[cardOf(k)].push(answer(k, formValue(v, a), numberDocType(k) ? fieldCheck(a, 'number', numberDocType(k)) : '', String(v).length > 60, { a, canVerify: canVerify && a.locked, raw: v }));
   }
   // The applicant's name, email and phone open the biographic details (as a form when they can still be edited)
   if (a.locked || !canEdit) {
     groups.bio.unshift(
-      answer('Applicant name', a.applicantName, fieldCheck(a, 'name'), true),
-      answer('Email', a.email || '—'), answer('Phone', a.phone || '—'),
+      answer('Applicant name', a.applicantName, fieldCheck(a, 'name'), true, { a, canVerify: canVerify && a.locked }),
+      answer('Email', a.email || '—', '', false, { a, canVerify: canVerify && a.locked }), answer('Phone', a.phone || '—', '', false, { a, canVerify: canVerify && a.locked }),
     ); // (the received date is shown under the applicant's name at the top)
   }
   const dl = (rows) => html`<dl class="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${rows}</dl>`;
@@ -303,9 +394,9 @@ async function detailView(el, ctx, id) {
   // Verification: each check is answered in the card it is about (above); this is where it is submitted
   const verificationFooter = () => (canVerify ? html`
     <form id="verify-form" class="space-y-4" novalidate>
-      <p class="text-sm text-slate-600">Mark each verification point in the cards above as fine or not. If any point is not fine, the application fails verification and the applicant is emailed to re-apply.</p>
+      <p class="text-sm text-slate-600">Mark each verification point in the cards above as fine or not, and mark any answer that isn’t valid. If anything is not fine or not valid, the application fails verification and the applicant is emailed to re-apply, with the answers to correct listed.</p>
       ${checksBlock(a._otherChecks, true)}
-      <label class="block"><span class="label">Note <span class="opt">(required if anything is not fine; included in the email to the applicant)</span></span><textarea name="note" class="input" rows="3" maxlength="2000"></textarea></label>
+      <label class="block"><span class="label">Note <span class="opt">(required if a check is not fine and no answer is marked; included in the email to the applicant)</span></span><textarea name="note" class="input" rows="3" maxlength="2000"></textarea></label>
       <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
       <div class="flex justify-end"><button type="submit" class="btn btn-primary">Submit verification</button></div>
     </form>` : v ? html`
@@ -462,13 +553,25 @@ async function detailView(el, ctx, id) {
     if (await submitting(f, () => api.patch(`/apps/enrollment/${id}`, body))) { toast('Details saved.'); reload(); }
   });
 
+  // Marking an answer as not valid (and taking that back)
+  on(el, 'click', '[data-flag-toggle]', (_e, b) => {
+    const d = b.closest('[data-flag-field]');
+    const on_ = d.classList.toggle('is-flagged');
+    d.classList.toggle('bg-rose-50', on_); d.classList.toggle('rounded-md', on_); d.classList.toggle('p-2', on_); d.classList.toggle('-m-2', on_);
+    $('[data-flag-box]', d).classList.toggle('hidden', !on_);
+    b.textContent = on_ ? 'Marked as not valid · undo' : 'Mark as not valid';
+    b.classList.toggle('text-rose-700', on_);
+    if (on_) $('[data-flag-reason]', d).focus();
+  });
+
   $('#verify-form', el)?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const f = e.target;
     const answers = Object.fromEntries(checks.map((c) => { const v = f[`c${c.id}`].value; return [c.id, v === 'yes' ? true : v === 'no' ? false : null]; }));
-    const failing = Object.values(answers).includes(false);
+    const flags = $$('[data-flag-field].is-flagged', el).map((d) => ({ field: d.dataset.flagField, reason: $('[data-flag-reason]', d).value.trim() }));
+    const failing = Object.values(answers).includes(false) || flags.length > 0;
     if (failing && !(await confirmDialog({ title: 'Fail verification?', message: 'The application will fail verification, and the applicant will be emailed and asked to re-apply.', confirmLabel: 'Fail verification' }))) return;
-    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/verify`, { checks: answers, note: f.note.value }))) {
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/verify`, { checks: answers, flags, note: f.note.value }))) {
       toast(failing ? 'Verification failed; the applicant has been emailed.' : 'Verified and sent for approval.'); reload();
     }
   });

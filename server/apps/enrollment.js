@@ -188,7 +188,7 @@ const shape = (a, { full = false } = {}) => ({
   ...(full && {
     verification: a.verified_at ? {
       by: person(a.verified_by, a.verified_by_name), at: a.verified_at,
-      checks: JSON.parse(a.verification_checks || '[]'), note: a.verification_note, passed: a.status !== 'failed_validation',
+      checks: JSON.parse(a.verification_checks || '[]'), flags: JSON.parse(a.verification_flags || '[]'), note: a.verification_note, passed: a.status !== 'failed_validation',
     } : null,
     decision: a.decided_at ? {
       by: person(a.decided_by, a.decided_by_name), at: a.decided_at,
@@ -640,6 +640,8 @@ const TARGET = 'enrollment_application';
 /** Applications read from the website form: what the applicant sent can't be changed (staff notes can). */
 const fromForm = (a) => !!a.fields;
 const FORM_FIELDS = ['applicantName', 'email', 'phone'];
+/** "Surname: not a real name", or "Surname is not valid" without a reason. */
+const flagText = (f) => (f.reason ? `${f.field}: ${f.reason}` : `${f.field} is not valid`);
 
 /* ---------- module ---------- */
 
@@ -747,6 +749,7 @@ export default {
     add('verified_at', 'TEXT');
     add('verification_checks', 'TEXT');
     add('verification_note', 'TEXT');
+    add('verification_flags', 'TEXT'); // [{field, reason}]: answers the coordinator marked as not valid
     add('decided_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
     add('decided_at', 'TEXT');
     add('decision_comment', 'TEXT');
@@ -1088,15 +1091,25 @@ export default {
         return { id: c.id, label: c.label, ok: v };
       });
       const note = str(req.body?.note, { field: 'Note', max: 2000 });
-      const passed = results.every((x) => x.ok);
-      if (!passed && !note) throw httpError(400, 'Add a note explaining what is missing or incorrect; it is included in the email to the applicant.');
+      // Answers marked as not valid (nonsense, a made-up number…): each one fails verification and is named in the email
+      const known = new Set(['Applicant name', 'Email', 'Phone', ...Object.keys(a.fields ? JSON.parse(a.fields) : {})]);
+      const rawFlags = Array.isArray(req.body?.flags) ? req.body.flags : [];
+      if (rawFlags.length > 200) throw httpError(400, 'Too many answers marked as not valid.');
+      const flags = [];
+      for (const f of rawFlags) {
+        const field = str(f?.field, { field: 'Field', max: 200 });
+        if (!field || !known.has(field)) throw httpError(400, `“${field || '?'}” is not an answer on this application.`);
+        if (!flags.some((x) => x.field === field)) flags.push({ field, reason: str(f?.reason, { field: 'Reason', max: 300 }) || null });
+      }
+      const passed = results.every((x) => x.ok) && !flags.length;
+      if (!passed && !note && !flags.length) throw httpError(400, 'Add a note explaining what is missing or incorrect; it is included in the email to the applicant.');
       const ts = now();
       tx(() => {
         const number = passed ? (a.application_number || nextApplicationNumber()) : a.application_number;
-        db.prepare(`UPDATE enrollment_applications SET status = ?, application_number = ?, verified_by = ?, verified_at = ?, verification_checks = ?, verification_note = ?, updated_at = ? WHERE id = ?`)
-          .run(passed ? 'awaiting_approval' : 'failed_validation', number, req.user.id, ts, JSON.stringify(results), note, ts, a.id);
+        db.prepare(`UPDATE enrollment_applications SET status = ?, application_number = ?, verified_by = ?, verified_at = ?, verification_checks = ?, verification_note = ?, verification_flags = ?, updated_at = ? WHERE id = ?`)
+          .run(passed ? 'awaiting_approval' : 'failed_validation', number, req.user.id, ts, JSON.stringify(results), note, flags.length ? JSON.stringify(flags) : null, ts, a.id);
         audit(req, passed ? 'enrollment.verified' : 'enrollment.verification_failed', { targetType: TARGET, targetId: a.id, targetLabel: label(get(a.id)),
-          details: { applicationNumber: number, failed: results.filter((x) => !x.ok).map((x) => x.label), note } });
+          details: { applicationNumber: number, failed: results.filter((x) => !x.ok).map((x) => x.label), ...(flags.length && { notValid: flags.map(flagText) }), note } });
       });
       const after = get(a.id);
       if (passed) {
@@ -1104,7 +1117,7 @@ export default {
           notify(id, { type: 'enrollment_approval', title: `Application ${after.application_number} (${after.applicant_name}) is waiting for approval`, link: `#/app/enrollment/${a.id}` });
         }
       } else {
-        await emailApplicant(after, 'failed_validation', { reason: note, failedChecks: results.filter((x) => !x.ok).map((x) => x.label) });
+        await emailApplicant(after, 'failed_validation', { reason: note, failedChecks: [...results.filter((x) => !x.ok).map((x) => x.label), ...flags.map(flagText)] });
       }
       res.json({ application: shape(get(a.id), { full: true }) });
     });
@@ -1149,7 +1162,7 @@ export default {
         const reason = str(req.body?.reason, { field: 'Reason', max: 2000 });
         if (!reason) throw httpError(400, 'A reason is required when declining an application.');
         db.prepare(`UPDATE enrollment_applications SET status = 'awaiting_processing', returned_by = ?, returned_at = ?, return_reason = ?,
-                    verified_by = NULL, verified_at = NULL, verification_checks = NULL, verification_note = NULL,
+                    verified_by = NULL, verified_at = NULL, verification_checks = NULL, verification_note = NULL, verification_flags = NULL,
                     decided_by = NULL, decided_at = NULL, decision_comment = NULL, updated_at = ? WHERE id = ?`).run(req.user.id, ts, reason, ts, a.id);
         audit(req, 'enrollment.returned', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { reason, previous: { verifiedAt: a.verified_at, decidedAt: a.decided_at, approvalComment: a.decision_comment } } });
         for (const id of usersWithPermission('enrollment.validate')) {
