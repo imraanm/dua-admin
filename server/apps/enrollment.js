@@ -89,6 +89,8 @@ Use this private link to correct only these answers. Everything else you sent st
 
 The link works until {{correctBy}}. If we don't receive your corrections by then, you will need to submit a new application.
 
+{{replyLine}}
+
 Kind regards,
 {{institution}}`,
     },
@@ -103,6 +105,8 @@ Please use this private link to correct them before {{correctBy}}:
 {{correctionLink}}
 
 If we don't receive your corrections by then, you will need to submit a new application.
+
+{{replyLine}}
 
 Kind regards,
 {{institution}}`,
@@ -119,6 +123,8 @@ Unfortunately we could not process it, because the following details were missin
 
 Please submit a new application with the correct details.
 
+{{replyLine}}
+
 Kind regards,
 {{institution}}`,
     },
@@ -129,6 +135,8 @@ Kind regards,
 We are pleased to let you know that your application to {{institution}} (application number {{applicationNumber}}) has been approved.
 
 Please find your application pack attached, including your ATII letter (reference {{letterReference}}).
+
+{{replyLine}}
 
 Kind regards,
 {{institution}}`,
@@ -144,6 +152,8 @@ Please let us know the status of your visa application (have you applied yet, an
 
 We will send you this reminder every few weeks until we hear that you have your visa. If you have decided not to continue with your application, you can stop these reminders on the same page.
 
+{{replyLine}}
+
 Kind regards,
 {{institution}}`,
     },
@@ -156,6 +166,8 @@ Congratulations on your visa! Please use this link to tell us when you expect to
 
 The link works for a limited time; we will send you a new one if needed.
 
+{{replyLine}}
+
 Kind regards,
 {{institution}}`,
     },
@@ -167,6 +179,8 @@ Thank you for your application to {{institution}} (application number {{applicat
 
 We regret to inform you that your application has been declined.
 {{reason}}
+
+{{replyLine}}
 
 Kind regards,
 {{institution}}`,
@@ -551,6 +565,8 @@ async function emailApplicant(a, kind, { reason = '', failedChecks = [], attachm
     institution: s.institutionName || config.appName,
     reason: reason ? `\n${kind === 'rejected' ? 'Reason' : 'Note'}: ${reason}\n` : '',
     failedChecks: failedChecks.map((c) => `- ${c}`).join('\n'),
+    replyTo: s.replyTo || '',
+    replyLine: s.replyTo ? `If you have any questions, please write to ${s.replyTo} (this address doesn't receive replies).` : '',
   };
   const subject = fill(tpl.subject, vars).trim();
   const body = fill(tpl.body, vars).replace(/\n{3,}/g, '\n\n').trim();
@@ -1429,8 +1445,10 @@ export default {
       <body class="min-h-dvh bg-slate-50"><main class="mx-auto max-w-lg px-4 py-12"><div class="card p-6">
       <p class="mb-4 text-sm font-semibold text-slate-500">${esc(getSettings().institutionName || config.appName)}</p>${body}</div></main>
       <script type="module" src="/js/public/${script}"></script></body></html>`;
+    const contactLower = () => (getSettings().replyTo ? `write to ${getSettings().replyTo}` : 'just reply to one of our emails');
+    const contact = () => (getSettings().replyTo ? `Please write to ${getSettings().replyTo}` : 'Please reply to our latest email');
     const done = (h, p) => page(h, `<h1 class="text-xl font-semibold text-slate-900">${esc(h)}</h1><p class="mt-2 text-sm text-slate-600">${esc(p)}</p>`);
-    const gone = done('This link is no longer valid', 'Links in our emails work for a limited time. Please reply to our latest email, or wait for our next one with a new link.');
+    const gone = () => done('This link is no longer valid', `Links in our emails work for a limited time. ${contact()} or wait for our next email with a new link.`);
     /** The application for a link, or null when the link is unknown, expired, or there is nothing left to ask. */
     const find = (token) => {
       if (typeof token !== 'string' || token.length < 20) return null;
@@ -1446,8 +1464,8 @@ export default {
     const show = (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
       const a = find(req.params.token);
-      if (!a) return res.status(404).send(gone);
-      if (a.applicant_stopped_at) return res.send(done('You won’t receive these reminders any more', 'If you change your mind, just reply to one of our emails.'));
+      if (!a) return res.status(404).send(gone());
+      if (a.applicant_stopped_at) return res.send(done('You won’t receive these reminders any more', `If you change your mind, ${contactLower()}.`));
       const doc = latestFile('visa', a.id);
       if (a.visa_status === 'refused') return res.send(done('Thank you for letting us know', 'We’re sorry to hear your visa was refused.'));
       if (a.visa_status === 'granted') {
@@ -1492,7 +1510,7 @@ export default {
     const save = async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
       const a = find(req.params.token);
-      if (!a) return res.status(404).send(gone);
+      if (!a) return res.status(404).send(gone());
       if (a.applicant_stopped_at) return show(req, res);
       const answer = String(req.body?.answer || '');
       const note = String(req.body?.note || '').trim().slice(0, 1000) || null;
@@ -1504,7 +1522,7 @@ export default {
         for (const id of usersWithPermission('enrollment.visa')) {
           notify(id, { type: 'enrollment_optout', title: `${a.applicant_name} (${a.application_number}) stopped the follow-up emails`, body: text, link: `#/app/enrollment/${a.id}` });
         }
-        return res.send(done('Done: you won’t receive these emails any more', 'Thank you for letting us know. If you change your mind, just reply to one of our emails.'));
+        return res.send(done('Done: you won’t receive these emails any more', `Thank you for letting us know. If you change your mind, ${contactLower()}.`));
       }
       if (!VISA_STATUSES.some((x) => x.key === answer) || (a.visa_status === 'granted' && answer !== 'granted')) return show(req, res);
       const arrival = answer === 'granted' && /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.arrivalDate || '')) ? req.body.arrivalDate : a.arrival_date;
@@ -1535,11 +1553,11 @@ export default {
       const a = db.prepare("SELECT * FROM enrollment_applications WHERE correction_token = ? AND status = 'awaiting_correction'").get(token);
       return a && Date.parse(a.correction_expires_at) > Date.now() ? a : null;
     };
-    const goneCorrection = done('This link is no longer valid', 'The link may have expired, or your corrections were already received. Please reply to our email if you need help.');
+    const goneCorrection = () => done('This link is no longer valid', `The link may have expired, or your corrections were already received. ${contact()} if you need help.`);
     const showCorrection = (req, res, { values = {}, error = null } = {}) => {
       res.setHeader('Cache-Control', 'no-store');
       const a = findCorrection(req.params.token);
-      if (!a) return res.status(404).send(goneCorrection);
+      if (!a) return res.status(404).send(goneCorrection());
       const uploads = pendingUploads(a);
       const checks = JSON.parse(a.verification_checks || '[]').filter((x) => !x.ok);
       const items = flagsOf(a).map(({ field, reason }, i) => {
@@ -1573,7 +1591,7 @@ export default {
     r.get('/correct/:token', (req, res) => showCorrection(req, res));
     r.post('/correct/:token', (req, res) => {
       const a = findCorrection(req.params.token);
-      if (!a) return res.status(404).send(goneCorrection);
+      if (!a) return res.status(404).send(goneCorrection());
       const uploads = pendingUploads(a);
       const typed = {};
       const values = {};

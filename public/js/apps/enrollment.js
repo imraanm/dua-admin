@@ -747,6 +747,7 @@ async function settingsView(el, ctx) {
           </div>
           <p class="mt-2 text-xs text-slate-500">Sharpness: higher asks for sharper photos. Each copy shows its own score, which helps when tuning this. A passport also passes the reading test when the two code lines at the bottom of the photo page can be read.</p>`)}
         ${section('Emails to applicants', html`
+          <p class="mb-4 text-sm text-slate-600">Every email can also use {{replyLine}} (“If you have any questions, please write to …”, naming the address applicants’ replies go to) or {{replyTo}} (the address alone).</p>
           <div class="space-y-6">
             ${emailBlock('correction_request', 'When answers are marked invalid (asks the applicant to correct them)', 'Placeholders: {{applicantName}}, {{failedChecks}} (the answers to correct, with the reasons), {{reason}} (the coordinator’s note), {{correctionLink}} (the applicant’s private link), {{correctBy}} (the date it stops working), {{institution}}.')}
             ${emailBlock('correction_reminder', 'Reminder to correct', 'Placeholders: {{applicantName}}, {{failedChecks}}, {{correctionLink}}, {{correctBy}}, {{institution}}.')}
