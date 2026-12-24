@@ -735,6 +735,7 @@ async function settingsView(el, ctx) {
             <label class="block"><span class="label">Visa follow-up email every (days)</span><input name="visaFollowUpDays" type="number" min="1" class="input" value="${s.visaFollowUpDays}"></label>
             <label class="block"><span class="label">Days the applicant has to correct</span><input name="correctionDays" type="number" min="1" class="input" value="${s.correctionDays}"></label>
             <label class="block"><span class="label">Remind the applicant to correct after (days)</span><input name="correctionReminderDays" type="number" min="1" class="input" value="${s.correctionReminderDays}"></label>
+            <label class="block"><span class="label">Applicants’ replies go to</span><input name="replyTo" type="email" class="input" value="${s.replyTo}" maxlength="254" placeholder="application_feedback@dua.org.za"></label>
             <label class="block"><span class="label">Institution name in emails</span><input name="institutionName" class="input" value="${s.institutionName}" maxlength="150" placeholder="${ctx.me ? 'DUA Admin' : ''}"></label>
           </div>`)}
         ${section('ID and passport copies', html`
@@ -765,7 +766,7 @@ async function settingsView(el, ctx) {
     const body = {
       reminderAfterHours: f.reminderAfterHours.value, reminderRepeatHours: f.reminderRepeatHours.value, visaFollowUpDays: f.visaFollowUpDays.value,
       correctionDays: f.correctionDays.value, correctionReminderDays: f.correctionReminderDays.value,
-      institutionName: f.institutionName.value,
+      institutionName: f.institutionName.value, replyTo: f.replyTo.value,
       documentQuality: { minShortSide: f['dq.minShortSide'].value, minSharpness: f['dq.minSharpness'].value, minReadableWords: f['dq.minReadableWords'].value },
       emails: Object.fromEntries(['correction_request', 'correction_reminder', 'failed_validation', 'pack', 'visa_followup', 'arrival', 'rejected'].map((k) => [k, { subject: f[`${k}.subject`].value, body: f[`${k}.body`].value }])),
     };

@@ -173,6 +173,8 @@ Kind regards,
     },
   },
   institutionName: '',
+  // Where applicants' replies go (Reply-To on every email to an applicant); the emails are sent from SMTP_FROM
+  replyTo: String(process.env.ENROLLMENT_REPLY_TO || '').trim(),
   // ID and passport copies: how clear they must be to pass the check
   documentQuality: { ...quality.QUALITY_DEFAULTS },
 };
@@ -557,7 +559,7 @@ async function emailApplicant(a, kind, { reason = '', failedChecks = [], attachm
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(a.id, kind, a.email, subject, body, status, error, files, now());
   if (!a.email) return ins('no_address', 'The application has no email address.');
   try {
-    const r = await sendMail({ to: a.email, subject, text: body, attachments });
+    const r = await sendMail({ to: a.email, subject, text: body, attachments, replyTo: s.replyTo || null });
     ins(r.delivered ? 'sent' : 'saved', r.delivered ? null : 'Email is not set up (SMTP); saved to data/outbox instead.');
   } catch (err) {
     console.error('[enrollment mail]', err.message);
@@ -1095,6 +1097,11 @@ export default {
         correctionDays: b.correctionDays !== undefined ? num(b.correctionDays, 'Days to correct', 1, 365) : cur.correctionDays,
         correctionReminderDays: b.correctionReminderDays !== undefined ? num(b.correctionReminderDays, 'Correction reminder (days)', 1, 365) : cur.correctionReminderDays,
         institutionName: b.institutionName !== undefined ? str(b.institutionName, { field: 'Institution name', max: 150 }) || '' : cur.institutionName,
+        replyTo: b.replyTo !== undefined ? (() => {
+          const e = (str(b.replyTo, { field: 'Replies go to', max: 254 }) || '').toLowerCase();
+          if (e && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) throw httpError(400, 'Enter a valid email address for replies.');
+          return e;
+        })() : cur.replyTo,
         documentQuality: b.documentQuality === undefined ? cur.documentQuality : {
           minShortSide: b.documentQuality.minShortSide !== undefined ? num(b.documentQuality.minShortSide, 'Smallest photo size (pixels)', 100, 5000) : cur.documentQuality.minShortSide,
           minSharpness: b.documentQuality.minSharpness !== undefined ? num(b.documentQuality.minSharpness, 'Sharpness needed', 1, 1000) : cur.documentQuality.minSharpness,
@@ -1106,7 +1113,7 @@ export default {
         }])),
       };
       const changes = {};
-      for (const k of ['reminderAfterHours', 'reminderRepeatHours', 'visaFollowUpDays', 'correctionDays', 'correctionReminderDays', 'institutionName']) if (cur[k] !== next[k]) changes[k] = { from: cur[k], to: next[k] };
+      for (const k of ['reminderAfterHours', 'reminderRepeatHours', 'visaFollowUpDays', 'correctionDays', 'correctionReminderDays', 'institutionName', 'replyTo']) if (cur[k] !== next[k]) changes[k] = { from: cur[k], to: next[k] };
       for (const k of Object.keys(next.documentQuality)) if (cur.documentQuality[k] !== next.documentQuality[k]) changes[`documentQuality.${k}`] = { from: cur.documentQuality[k], to: next.documentQuality[k] };
       for (const k of Object.keys(next.emails)) if (JSON.stringify(cur.emails[k]) !== JSON.stringify(next.emails[k])) changes[`email:${k}`] = { from: '(previous text)', to: '(new text)' };
       saveSettings(next);

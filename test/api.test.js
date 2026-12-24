@@ -16,7 +16,7 @@ let server;
 
 before(async () => {
   server = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server/index.js'], {
-    env: { ...process.env, PORT: String(PORT), DATA_DIR, APP_URL: BASE, SMTP_HOST: '', JOBS_DISABLED: 'true' },
+    env: { ...process.env, PORT: String(PORT), DATA_DIR, APP_URL: BASE, SMTP_HOST: '', JOBS_DISABLED: 'true', ENROLLMENT_REPLY_TO: 'feedback@institution.example' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   for (let i = 0; i < 50; i++) {
@@ -330,6 +330,7 @@ test('sending the application pack needs the ATII reference and letter; pack doc
   assert.deepEqual(a.emails[0].attachments, ['Welcome guide.pdf', 'ATII letter.pdf']);
   const mail = outboxFor('zainab@example.com').pop();
   assert.match(mail, /ATII-77/);
+  assert.match(mail, /^Reply-To: feedback@institution\.example$/m); // applicants reply to the feedback address
   assert.match(mail, /- ATII letter\.pdf/);
   const file = await fetch(`${BASE}/api/apps/enrollment/files/${a.letterFile.id}`, { headers: { Cookie: coord.cookie() } });
   assert.equal(await file.text(), '%PDF letter');
