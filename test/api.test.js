@@ -331,7 +331,7 @@ test('sending the application pack needs the ATII reference and letter; pack doc
   const mail = outboxFor('zainab@example.com').pop();
   assert.match(mail, /ATII-77/);
   assert.match(mail, /^Reply-To: feedback@institution\.example$/m); // applicants reply to the feedback address
-  assert.match(mail, /please write to feedback@institution\.example/);
+  assert.match(mail, /reply to this email or write to feedback@institution\.example/);
   assert.match(mail, /- ATII letter\.pdf/);
   const file = await fetch(`${BASE}/api/apps/enrollment/files/${a.letterFile.id}`, { headers: { Cookie: coord.cookie() } });
   assert.equal(await file.text(), '%PDF letter');

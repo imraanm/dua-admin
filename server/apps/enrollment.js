@@ -566,7 +566,7 @@ async function emailApplicant(a, kind, { reason = '', failedChecks = [], attachm
     reason: reason ? `\n${kind === 'rejected' ? 'Reason' : 'Note'}: ${reason}\n` : '',
     failedChecks: failedChecks.map((c) => `- ${c}`).join('\n'),
     replyTo: s.replyTo || '',
-    replyLine: s.replyTo ? `If you have any questions, please write to ${s.replyTo} (this address doesn't receive replies).` : '',
+    replyLine: s.replyTo ? `If you have any questions, reply to this email or write to ${s.replyTo}.` : '',
   };
   const subject = fill(tpl.subject, vars).trim();
   const body = fill(tpl.body, vars).replace(/\n{3,}/g, '\n\n').trim();
