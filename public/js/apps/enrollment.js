@@ -12,7 +12,7 @@ import { pageHeader, statusBadge, badge, fmtDate, fmtDateTime, relTime, emptySta
 const TONE = { awaiting_processing: 'amber', awaiting_correction: 'gray', awaiting_approval: 'blue', awaiting_letter: 'violet', pack_sent: 'blue', arrived: 'green', rejected: 'red', failed_validation: 'red' };
 const FIELD = { applicantName: 'Applicant', email: 'Email', phone: 'Phone', receivedOn: 'Received on', notes: 'Notes' };
 const EMAIL_STATUS = { sent: ['Sent', 'green'], saved: ['Saved, not sent (email not set up)', 'amber'], failed: ['Failed', 'red'], no_address: ['Not sent: no email address', 'amber'] };
-const EMAIL_KIND = { correction_request: 'Correction link', correction_reminder: 'Correction reminder', failed_validation: 'Failed verification', rejected: 'Rejected', pack: 'Application pack', visa_followup: 'Visa follow-up', arrival: 'Arrival date and visa' };
+const EMAIL_KIND = { access_code: 'Code to open their page', correction_received: 'Corrections received', correction_request: 'Correction link', correction_reminder: 'Correction reminder', failed_validation: 'Failed verification', rejected: 'Rejected', pack: 'Application pack', visa_followup: 'Visa follow-up', arrival: 'Arrival date and visa' };
 // A form answer; a file answer reads "name (https://link)" and becomes a link to the file on the website
 // Opens the copy saved from the email when there is one, otherwise the file on the website.
 const formValue = (v, a) => html`${String(v).split('\n').map((line) => {
@@ -370,6 +370,7 @@ function historyHtml(entries) {
     'enrollment.document_unclear': 'found an unclear ID or passport copy',
     'enrollment.correction_requested': 'marked answers as invalid and emailed the applicant a link to correct them',
     'enrollment.corrected': 'corrected their application',
+    'enrollment.applicant_opened': 'entered the emailed code and opened their page',
     'enrollment.correction_expired': 'expired before the applicant corrected it: the application failed verification',
     'enrollment.correction_cancelled': 'failed the application instead of waiting for corrections, and asked the applicant to re-apply',
     'enrollment.document_mismatch': 'found that the name or number on an ID or passport copy may not match the form',
@@ -754,6 +755,7 @@ async function settingsView(el, ctx) {
           <p class="mb-4 text-sm text-slate-600">Every email can also use {{replyLine}} (“If you have any questions, reply to this email or write to …”, naming the address applicants’ replies go to) or {{replyTo}} (the address alone).</p>
           <div class="space-y-6">
             ${emailBlock('correction_request', 'When answers are marked invalid (asks the applicant to correct them)', 'Placeholders: {{applicantName}}, {{failedChecks}} (the answers to correct, with the reasons), {{reason}} (the coordinator’s note), {{correctionLink}} (the applicant’s private link), {{correctBy}} (the date it stops working), {{institution}}.')}
+            ${emailBlock('correction_received', 'When the applicant’s corrections arrive (sent to the address the link went to, and to a corrected one)', 'Placeholders: {{applicantName}}, {{institution}}, {{replyLine}}.')}
             ${emailBlock('correction_reminder', 'Reminder to correct', 'Placeholders: {{applicantName}}, {{failedChecks}}, {{correctionLink}}, {{correctBy}}, {{institution}}.')}
             ${emailBlock('failed_validation', 'When an application fails verification (asked to re-apply, or the correction link expired)', 'Placeholders: {{applicantName}}, {{reference}}, {{failedChecks}}, {{reason}} (the coordinator’s note), {{institution}}.')}
             ${emailBlock('pack', 'The application pack', 'Placeholders: {{applicantName}}, {{applicationNumber}}, {{letterReference}} (ATII reference number), {{institution}}. The pack documents and the ATII letter are attached.')}
@@ -773,7 +775,7 @@ async function settingsView(el, ctx) {
       correctionDays: f.correctionDays.value, correctionReminderDays: f.correctionReminderDays.value,
       institutionName: f.institutionName.value, replyTo: f.replyTo.value,
       documentQuality: { minShortSide: f['dq.minShortSide'].value, minSharpness: f['dq.minSharpness'].value, minReadableWords: f['dq.minReadableWords'].value },
-      emails: Object.fromEntries(['correction_request', 'correction_reminder', 'failed_validation', 'pack', 'visa_followup', 'arrival', 'rejected'].map((k) => [k, { subject: f[`${k}.subject`].value, body: f[`${k}.body`].value }])),
+      emails: Object.fromEntries(['correction_request', 'correction_reminder', 'correction_received', 'failed_validation', 'pack', 'visa_followup', 'arrival', 'rejected'].map((k) => [k, { subject: f[`${k}.subject`].value, body: f[`${k}.body`].value }])),
     };
     try { await api.put('/apps/enrollment/settings', body); toast('Settings saved.'); reload(); } catch (err) { toast(err.message, 'error'); }
   });

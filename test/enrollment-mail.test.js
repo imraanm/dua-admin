@@ -290,7 +290,17 @@ test('one PDF holds the application’s details and every attachment, ready to p
   assert.equal((await fetch(`${BASE}/api/apps/enrollment/${w.id}/print.pdf`)).status, 401);
 });
 
-const page = (p, form) => fetch(BASE + p, form ? { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form) } : {});
+let applicant = ''; // the cookie of an applicant who entered their code
+const page = (p, form) => fetch(BASE + p, { redirect: 'manual', ...(form && { method: 'POST', body: new URLSearchParams(form) }), headers: { ...(form && { 'Content-Type': 'application/x-www-form-urlencoded' }), ...(applicant && { Cookie: applicant }) } });
+const outbox = (addr) => fs.readdirSync(path.join(DATA_DIR, 'outbox')).filter((f) => f.includes(addr)).sort().map((f) => fs.readFileSync(path.join(DATA_DIR, 'outbox', f), 'utf8'));
+async function enterCode(link, addr) {
+  applicant = '';
+  await page(link, { _access: 'send' });
+  const code = outbox(addr).filter((m) => /^Subject: Your code: /m.test(m)).pop().match(/Your code: (\d{6})/)[1];
+  const r = await page(link, { _access: 'verify', code });
+  assert.equal(r.status, 303);
+  applicant = r.headers.get('set-cookie').split(';')[0];
+}
 
 test('answers marked invalid: the applicant corrects them through a private link, and the application comes back', async () => {
   const { applications: [w] } = await call('GET', '/apps/enrollment?q=yusuf.testman');
@@ -309,6 +319,9 @@ test('answers marked invalid: the applicant corrects them through a private link
   const link = mailBody.match(/\/p\/enrollment\/correct\/[A-Za-z0-9_-]+/)[0];
 
   // The page asks for the marked answers only
+  applicant = '';
+  assert.match(await (await page(link)).text(), /Confirm it’s you/);
+  await enterCode(link, r.application.email);
   const html = await (await page(link)).text();
   assert.match(html, /Correct your application/);
   assert.match(html, /Not a country/);
@@ -317,14 +330,16 @@ test('answers marked invalid: the applicant corrects them through a private link
   const missing = await page(link, { f0: 'South Africa', f1: 'Yusuf Testman' });
   assert.equal(missing.status, 400);
   assert.match(await missing.text(), new RegExp(`Please answer: ${fileField.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}`));
-  assert.equal((await fetch(`${BASE}${link}/file/2?name=virus.exe`, { method: 'POST', body: 'x' })).status, 400);
-  assert.equal((await fetch(`${BASE}${link}/file/0?name=a.pdf`, { method: 'POST', body: 'x' })).status, 404); // not a file answer
-  const up = await fetch(`${BASE}${link}/file/2?name=new-copy.pdf`, { method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: '%PDF new copy' });
+  assert.equal((await fetch(`${BASE}${link}/file/2?name=virus.exe`, { method: 'POST', body: 'x', headers: { Cookie: applicant } })).status, 400);
+  assert.equal((await fetch(`${BASE}${link}/file/0?name=a.pdf`, { method: 'POST', body: 'x', headers: { Cookie: applicant } })).status, 404); // not a file answer
+  const up = await fetch(`${BASE}${link}/file/2?name=new-copy.pdf`, { method: 'POST', headers: { 'Content-Type': 'application/pdf', Cookie: applicant }, body: '%PDF new copy' });
   assert.equal(up.status, 201);
   const ok = await page(link, { f0: 'South Africa', f1: 'Yusuf Testman' });
   assert.equal(ok.status, 200);
   assert.match(await ok.text(), /received your corrections/);
   assert.equal((await page(link)).status, 404); // the link is used up
+  await new Promise((res) => setTimeout(res, 200));
+  assert.ok(outbox(r.application.email).some((m) => /received the corrections/.test(m))); // the applicant is told
 
   const a = (await call('GET', `/apps/enrollment/${w.id}`)).application;
   assert.equal(a.status, 'awaiting_processing');

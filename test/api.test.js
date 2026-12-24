@@ -216,7 +216,11 @@ const upload = async (c, p, name, text) => {
   const res = await fetch(`${BASE}/api${p}?name=${encodeURIComponent(name)}`, { method: 'POST', headers: { 'X-Requested-With': 'fetch', 'Content-Type': 'application/pdf', Cookie: c.cookie() }, body: Buffer.from(text) });
   return { status: res.status, ...(await res.json()) };
 };
-const outboxFor = (addr) => fs.readdirSync(path.join(DATA_DIR, 'outbox')).filter((f) => f.includes(addr)).sort().map((f) => fs.readFileSync(path.join(DATA_DIR, 'outbox', f), 'utf8'));
+const mailsTo = (addr) => fs.readdirSync(path.join(DATA_DIR, 'outbox')).filter((f) => f.includes(addr)).sort().map((f) => fs.readFileSync(path.join(DATA_DIR, 'outbox', f), 'utf8'));
+const isCode = (m) => /^Subject: Your code: /m.test(m);
+/** The emails to an address, leaving out the codes that open the applicant's pages. */
+const outboxFor = (addr) => mailsTo(addr).filter((m) => !isCode(m));
+const codeFor = (addr) => mailsTo(addr).filter(isCode).pop()?.match(/Your code: (\d{6})/)[1];
 let appId;
 
 test('demo workflow users are seeded and see their own work first', async () => {
@@ -339,7 +343,16 @@ test('sending the application pack needs the ATII reference and letter; pack doc
 
 const day = 864e5;
 const linkIn = (mail) => mail.match(/\/p\/enrollment\/visa\/([A-Za-z0-9_-]+)/)?.[0];
-const pub = (p, form) => fetch(BASE + p, form ? { method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form) } : {});
+let applicant = ''; // the cookie of an applicant who entered their code
+const pub = (p, form) => fetch(BASE + p, { redirect: 'manual', ...(form && { method: 'POST', body: new URLSearchParams(form) }), headers: { ...(form && { 'Content-Type': 'application/x-www-form-urlencoded' }), ...(applicant && { Cookie: applicant }) } });
+/** The applicant asks for the emailed code and enters it, which opens their pages in this "browser". */
+async function enterCode(link, addr) {
+  applicant = '';
+  assert.match(await (await pub(link, { _access: 'send' })).text(), /We’ve emailed a code/);
+  const r = await pub(link, { _access: 'verify', code: codeFor(addr) });
+  assert.equal(r.status, 303);
+  applicant = r.headers.get('set-cookie').split(';')[0];
+}
 
 test('visa follow-up emails go out every 14 days with the applicant’s private link', async () => {
   const r1 = await admin.post('/apps/enrollment/settings/run-reminders', { at: new Date(Date.now() + 13 * day).toISOString() });
@@ -358,8 +371,39 @@ test('visa follow-up emails go out every 14 days with the applicant’s private 
   assert.equal((await coord.post(`/apps/enrollment/${appId}/visa`, { status: 'applied', arrivalDate: '2026-02-01' })).status, 400); // arrival date only once granted
 });
 
+test('the private page opens only with a code emailed to the applicant', async () => {
+  const link = linkIn(outboxFor('zainab@example.com').pop());
+  applicant = '';
+  let page = await (await pub(link)).text();
+  assert.match(page, /Confirm it’s you/);
+  assert.match(page, /za•••@example\.com/);
+  assert.doesNotMatch(page, /Where are you with your visa/);
+  assert.equal((await pub(link, { answer: 'applied' })).status, 403); // can't answer without the code
+  assert.equal((await fetch(`${BASE}${link}/document?name=v.pdf`, { method: 'POST', body: 'x' })).status, 404); // (only once granted)
+  page = await (await pub(link, { _access: 'send' })).text();
+  assert.match(page, /We’ve emailed a code/);
+  assert.equal((await pub(link, { _access: 'send' })).status, 429); // not again straight away
+  const code = codeFor('zainab@example.com');
+  assert.match(code, /^\d{6}$/);
+  const wrong = code === '000000' ? '111111' : '000000';
+  for (let i = 4; i >= 1; i--) assert.match(await (await pub(link, { _access: 'verify', code: wrong })).text(), new RegExp(`${i} tr`));
+  assert.match(await (await pub(link, { _access: 'verify', code: wrong })).text(), /Too many wrong tries/);
+  assert.equal((await pub(link, { _access: 'verify', code })).status, 400); // locked after 5 wrong tries
+  // Staff see that a code was sent, but not the code
+  const a = (await coord.get(`/apps/enrollment/${appId}`)).application;
+  const codeMail = a.emails.find((m) => m.kind === 'access_code');
+  assert.ok(codeMail);
+  assert.doesNotMatch(codeMail.body + codeMail.subject, new RegExp(code));
+});
+
 test('the applicant answers on the private page; a granted visa asks for the arrival date and visa copy', async () => {
   const link = linkIn(outboxFor('zainab@example.com').pop());
+  const { DatabaseSync } = await import('node:sqlite');
+  const d = new DatabaseSync(path.join(DATA_DIR, 'dua-admin.db'));
+  d.prepare("UPDATE enrollment_applications SET access_codes_sent = NULL WHERE id = ?").run(appId); // (the test above asked for one a moment ago)
+  d.close();
+  await enterCode(link, 'zainab@example.com');
+  assert.ok((await coord.get(`/apps/enrollment/${appId}/history`)).entries.some((e) => e.action === 'enrollment.applicant_opened'));
   let page = await (await pub(link)).text();
   assert.match(page, /Where are you with your visa application/);
   assert.equal((await pub('/p/enrollment/visa/not-a-real-token-123456789')).status, 404);
@@ -379,7 +423,8 @@ test('the applicant answers on the private page; a granted visa asks for the arr
   let a = (await coord.get(`/apps/enrollment/${appId}`)).application;
   assert.equal(a.visa.arrivalDate, '2027-01-15');
   assert.equal(a.visa.stoppedAt, null);
-  const up = await fetch(`${BASE}${link}/document?name=visa.pdf`, { method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: Buffer.from('%PDF visa') });
+  assert.equal((await fetch(`${BASE}${link}/document?name=visa.pdf`, { method: 'POST', body: 'x' })).status, 403); // needs the code too
+  const up = await fetch(`${BASE}${link}/document?name=visa.pdf`, { method: 'POST', headers: { 'Content-Type': 'application/pdf', Cookie: applicant }, body: Buffer.from('%PDF visa') });
   assert.equal(up.status, 201);
   a = (await coord.get(`/apps/enrollment/${appId}`)).application;
   assert.equal(a.visaDocument.name, 'visa.pdf');
@@ -414,6 +459,7 @@ async function packSent(name, email) {
 test('the applicant can opt out of the follow-up emails; staff are told and cannot restart them', async () => {
   const { id, link } = await packSent('Omar Optout', 'omar@example.com');
   assert.ok(link);
+  await enterCode(link, 'omar@example.com');
   const page = await (await pub(link, { answer: 'stop', note: 'Going elsewhere' })).text();
   assert.match(page, /won’t receive these emails/);
   const a = (await coord.get(`/apps/enrollment/${id}`)).application;

@@ -38,7 +38,9 @@ import { notify } from '../notify.js';
 import { registerJob } from '../jobs.js';
 import { httpError, requirePerm, str, intParam, date, oneOf } from '../middleware.js';
 import { localDate } from '../time.js';
-import { randomToken } from '../security.js';
+import { randomToken, sha256 } from '../security.js';
+import crypto from 'node:crypto';
+import { cookies } from '../middleware.js';
 import * as intake from './enrollment-mail.js';
 import * as quality from './enrollment-docquality.js';
 import { applicationPdf } from './enrollment-print.js';
@@ -88,6 +90,19 @@ Use this private link to correct only these answers. Everything else you sent st
 {{correctionLink}}
 
 The link works until {{correctBy}}. If we don't receive your corrections by then, you will need to submit a new application.
+
+{{replyLine}}
+
+Kind regards,
+{{institution}}`,
+    },
+    correction_received: {
+      subject: 'We have received your corrections',
+      body: `Dear {{applicantName}},
+
+Thank you, we have received the corrections to your application to {{institution}}. We will check your application again and let you know.
+
+If you didn't make these corrections, please let us know straight away.
 
 {{replyLine}}
 
@@ -688,6 +703,75 @@ export function runReminders(at = Date.now()) {
   return people.length;
 }
 
+/* ---------- applicant pages: a code emailed to the applicant opens them ---------- */
+
+// The private links in emails only open their page after the applicant enters a code sent to the email address on
+// the application, so a forwarded or leaked link isn't enough. Once entered, that browser stays unlocked for a while.
+export const ACCESS = { codeMinutes: 10, maxTries: 5, sessionMinutes: 30, resendSeconds: 60, maxCodesPerHour: 5 };
+const ACCESS_COOKIE = 'dua_applicant';
+const accessKey = (a, code) => sha256(`${a.id}:${code}`);
+/** "im•••@gmail.com" */
+const maskEmail = (e) => String(e || '').replace(/^(.{1,2})[^@]*@/, '$1•••@');
+const codesSent = (a) => JSON.parse(a.access_codes_sent || '[]').filter((t) => Date.now() - Date.parse(t) < 36e5);
+
+/** Emails a new 6-digit code. Returns an error message when one can't be sent yet. */
+async function sendAccessCode(a) {
+  if (!a.email) return 'There is no email address on this application.';
+  const sent = codesSent(a);
+  const last = sent.length ? Date.parse(sent[sent.length - 1]) : 0;
+  if (Date.now() - last < ACCESS.resendSeconds * 1000) return 'A code was sent less than a minute ago. Please check your inbox (and spam folder), or wait a moment before asking for another.';
+  if (sent.length >= ACCESS.maxCodesPerHour) return 'Too many codes were asked for. Please try again in an hour.';
+  const code = String(crypto.randomInt(0, 1e6)).padStart(6, '0');
+  const ts = now();
+  db.prepare('UPDATE enrollment_applications SET access_code_hash = ?, access_code_expires_at = ?, access_code_tries = 0, access_codes_sent = ? WHERE id = ?')
+    .run(accessKey(a, code), new Date(Date.now() + ACCESS.codeMinutes * 6e4).toISOString(), JSON.stringify([...sent, ts]), a.id);
+  const s = getSettings();
+  const institution = s.institutionName || config.appName;
+  const subject = `Your code: ${code}`;
+  const body = (c) => `Dear ${a.applicant_name},\n\nYour code to open your application page is:\n\n${c}\n\nIt works for ${ACCESS.codeMinutes} minutes. If you didn't ask for it, you can ignore this email: nobody can open the page without the code.\n\nKind regards,\n${institution}`;
+  // The record staff see leaves the code out
+  const ins = (status, error = null) => db.prepare(`INSERT INTO enrollment_emails (application_id, kind, to_addr, subject, body, status, error, created_at) VALUES (?, 'access_code', ?, ?, ?, ?, ?, ?)`)
+    .run(a.id, a.email, 'Your code: ••••••', body('••••••'), status, error, ts);
+  try {
+    const r = await sendMail({ to: a.email, subject, text: body(code), replyTo: s.replyTo || null });
+    ins(r.delivered ? 'sent' : 'saved', r.delivered ? null : 'Email is not set up (SMTP); saved to data/outbox instead.');
+  } catch (err) {
+    ins('failed', String(err.message || err).slice(0, 500));
+    return 'The code could not be sent. Please try again later.';
+  }
+  return null;
+}
+
+/** Checks a code. Returns an error message, or null when it's right (the code is then used up). */
+function checkAccessCode(a, code) {
+  if (!a.access_code_hash || Date.parse(a.access_code_expires_at) < Date.now()) return 'This code has expired. Please ask for a new one.';
+  if (a.access_code_tries >= ACCESS.maxTries) return 'Too many wrong tries. Please ask for a new code.';
+  const ok = /^\d{6}$/.test(code) && crypto.timingSafeEqual(Buffer.from(accessKey(a, code)), Buffer.from(a.access_code_hash));
+  if (!ok) {
+    db.prepare('UPDATE enrollment_applications SET access_code_tries = access_code_tries + 1 WHERE id = ?').run(a.id);
+    const left = ACCESS.maxTries - a.access_code_tries - 1;
+    return left > 0 ? `That code isn't right. ${left} ${left === 1 ? 'try' : 'tries'} left.` : 'Too many wrong tries. Please ask for a new code.';
+  }
+  db.prepare('UPDATE enrollment_applications SET access_code_hash = NULL, access_code_expires_at = NULL, access_code_tries = 0 WHERE id = ?').run(a.id);
+  return null;
+}
+
+/** Whether this browser has entered a code for the application recently. */
+function unlocked(req, a) {
+  const token = req.cookies?.[ACCESS_COOKIE];
+  if (!token) return false;
+  return !!db.prepare('SELECT 1 FROM enrollment_applicant_sessions WHERE token_hash = ? AND application_id = ? AND expires_at > ?').get(sha256(token), a.id, now());
+}
+function unlock(res, a) {
+  const token = randomToken();
+  db.prepare('DELETE FROM enrollment_applicant_sessions WHERE expires_at < ?').run(now());
+  db.prepare('INSERT INTO enrollment_applicant_sessions (token_hash, application_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
+    .run(sha256(token), a.id, new Date(Date.now() + ACCESS.sessionMinutes * 6e4).toISOString(), now());
+  res.cookie(ACCESS_COOKIE, token, { httpOnly: true, sameSite: 'lax', secure: config.cookieSecure, path: '/p/enrollment', maxAge: ACCESS.sessionMinutes * 6e4 });
+}
+/** The applicant's sessions end once the page has done its job (corrections sent, student arrived). */
+const lockAll = (a) => db.prepare('DELETE FROM enrollment_applicant_sessions WHERE application_id = ?').run(a.id);
+
 /* ---------- corrections by the applicant ---------- */
 
 const FILE_LINE = /^(.*) \((https:\/\/[^\s)]+)\)$/;
@@ -773,8 +857,13 @@ function applyCorrection(a, typed) {
   for (const uid of usersWithPermission('enrollment.validate')) {
     notify(uid, { type: 'enrollment_corrected', title: `${after.applicant_name} corrected their application`, body: corrections.map((c) => c.field).join(', '), link: `#/app/enrollment/${a.id}` });
   }
-  // A corrected name, number or copy is checked against the copies again
+  lockAll(a);
+  // A corrected name, number or copy is checked against the copies again; the applicant is told they arrived
   setImmediate(() => checkDocuments(a.id).catch((err) => console.error('[enrollment] document check failed:', err.message)));
+  // (to the address the link was sent to, and to a corrected one too)
+  for (const email of new Set([a.email, after.email].filter(Boolean))) {
+    setImmediate(() => emailApplicant({ ...get(a.id), email }, 'correction_received').catch((err) => console.error('[enrollment mail]', err.message)));
+  }
 }
 
 /* ---------- input ---------- */
@@ -939,7 +1028,16 @@ export default {
     if (!ecols.includes('attachments')) db.exec('ALTER TABLE enrollment_emails ADD COLUMN attachments TEXT');
     add('docs_checked_at', 'TEXT');
     // Corrections: the applicant's private link while awaiting correction, and the answers corrected last ([{field, reason, before, after}])
-    for (const c of ['correction_token', 'correction_requested_at', 'correction_expires_at', 'correction_reminded_at', 'corrected_at', 'corrections']) add(c, 'TEXT');           // when the ID / passport copies were last checked for clarity
+    for (const c of ['correction_token', 'correction_requested_at', 'correction_expires_at', 'correction_reminded_at', 'corrected_at', 'corrections']) add(c, 'TEXT');
+    // The code that opens the applicant's pages (hashed), and when codes were sent (for the hourly limit)
+    for (const c of ['access_code_hash', 'access_code_expires_at', 'access_codes_sent']) add(c, 'TEXT');
+    add('access_code_tries', 'INTEGER NOT NULL DEFAULT 0');
+    db.exec(`CREATE TABLE IF NOT EXISTS enrollment_applicant_sessions (
+      token_hash TEXT PRIMARY KEY,
+      application_id INTEGER NOT NULL REFERENCES enrollment_applications(id) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`);           // when the ID / passport copies were last checked for clarity
     const fcols = db.prepare('PRAGMA table_info(enrollment_files)').all().map((c) => c.name);
     for (const [col, type] of [['doc_type', 'TEXT'], ['quality', 'TEXT'], ['source_url', 'TEXT'], ['form_field', 'TEXT']]) {
       if (!fcols.includes(col)) db.exec(`ALTER TABLE enrollment_files ADD COLUMN ${col} ${type}`); // doc_type: id | passport; quality: the clarity check (JSON)
@@ -1447,6 +1545,44 @@ export default {
       <script type="module" src="/js/public/${script}"></script></body></html>`;
     const contactLower = () => (getSettings().replyTo ? `write to ${getSettings().replyTo}` : 'just reply to one of our emails');
     const contact = () => (getSettings().replyTo ? `Please write to ${getSettings().replyTo}` : 'Please reply to our latest email');
+    r.use(cookies);
+    const codePage = (res, a, { error = null, info = null, status = 200 } = {}) => {
+      const pending = a.access_code_hash && Date.parse(a.access_code_expires_at) > Date.now();
+      res.status(status).send(page('Confirm it’s you', `
+        <h1 class="text-xl font-semibold text-slate-900">Confirm it’s you</h1>
+        <p class="mt-2 text-sm text-slate-600">To keep your application safe, this page opens only with a code we email to ${esc(maskEmail(a.email))}, the address on your application.</p>
+        ${info ? `<div class="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">${esc(info)}</div>` : ''}
+        ${error ? `<div class="mt-4 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">${esc(error)}</div>` : ''}
+        ${pending ? `<form method="post" class="mt-5 space-y-3"><input type="hidden" name="_access" value="verify">
+          <label class="block"><span class="label">The 6-digit code from the email</span><input name="code" class="input mt-1 font-mono tracking-widest" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required autofocus></label>
+          <button class="btn btn-primary">Continue</button></form>` : ''}
+        <form method="post" class="${pending ? 'mt-4 border-t border-slate-200 pt-4' : 'mt-5'}"><input type="hidden" name="_access" value="send">
+          <button class="${pending ? 'text-sm text-slate-600 underline' : 'btn btn-primary'}">${pending ? 'Send a new code' : 'Email me a code'}</button></form>
+        <p class="mt-4 text-xs text-slate-500">The code works for ${ACCESS.codeMinutes} minutes. Once it’s entered, this browser stays signed in to the page for ${ACCESS.sessionMinutes} minutes.</p>`));
+    };
+    /**
+     * true when this browser may see the applicant's page; otherwise answers with the "Confirm it's you" page,
+     * sending or checking a code when that was asked for.
+     */
+    const gate = async (req, res, a, kind) => {
+      if (unlocked(req, a)) return true;
+      res.setHeader('Cache-Control', 'no-store');
+      const act = req.method === 'POST' ? String(req.body?._access || '') : '';
+      if (act === 'send') {
+        const err = await sendAccessCode(a);
+        codePage(res, get(a.id), err ? { error: err, status: 429 } : { info: `We’ve emailed a code to ${maskEmail(a.email)}. It can take a minute to arrive; check your spam folder too.` });
+      } else if (act === 'verify') {
+        const err = checkAccessCode(a, String(req.body?.code || '').replace(/\s/g, ''));
+        if (err) codePage(res, get(a.id), { error: err, status: 400 });
+        else {
+          unlock(res, a);
+          audit(null, 'enrollment.applicant_opened', { actor: { id: null, name: a.applicant_name, email: a.email || 'applicant' }, targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { page: kind } });
+          res.redirect(303, req.originalUrl);
+        }
+      } else codePage(res, a, { status: req.method === 'POST' ? 403 : 200 });
+      return false;
+    };
+    const locked = { error: 'Please open the page from the link in our email again.' };
     const done = (h, p) => page(h, `<h1 class="text-xl font-semibold text-slate-900">${esc(h)}</h1><p class="mt-2 text-sm text-slate-600">${esc(p)}</p>`);
     const gone = () => done('This link is no longer valid', `Links in our emails work for a limited time. ${contact()} or wait for our next email with a new link.`);
     /** The application for a link, or null when the link is unknown, expired, or there is nothing left to ask. */
@@ -1461,10 +1597,11 @@ export default {
     const stopOption = radio('stop', 'I don’t want to continue with my application: please stop these emails', false);
     const noteField = '<label class="block pt-2"><span class="label">Anything you’d like to add <span class="opt">(optional)</span></span><textarea name="note" rows="3" maxlength="1000" class="input"></textarea></label>';
 
-    const show = (req, res) => {
+    const show = async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
       const a = find(req.params.token);
       if (!a) return res.status(404).send(gone());
+      if (!(await gate(req, res, a, 'visa'))) return;
       if (a.applicant_stopped_at) return res.send(done('You won’t receive these reminders any more', `If you change your mind, ${contactLower()}.`));
       const doc = latestFile('visa', a.id);
       if (a.visa_status === 'refused') return res.send(done('Thank you for letting us know', 'We’re sorry to hear your visa was refused.'));
@@ -1511,6 +1648,7 @@ export default {
       res.setHeader('Cache-Control', 'no-store');
       const a = find(req.params.token);
       if (!a) return res.status(404).send(gone());
+      if (!(await gate(req, res, a, 'visa'))) return;
       if (a.applicant_stopped_at) return show(req, res);
       const answer = String(req.body?.answer || '');
       const note = String(req.body?.note || '').trim().slice(0, 1000) || null;
@@ -1537,6 +1675,7 @@ export default {
     r.post('/visa/:token/document', express.raw({ type: () => true, limit: '15mb' }), (req, res) => {
       const a = find(req.params.token);
       if (!a || a.visa_status !== 'granted' || a.applicant_stopped_at) return res.status(404).json({ error: 'This link is no longer valid.' });
+      if (!unlocked(req, a)) return res.status(403).json(locked);
       let f;
       try { f = saveUpload(req, 'visa', a.id); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
       audit(null, 'enrollment.visa_document', { actor: { id: null, name: a.applicant_name, email: a.email || 'applicant' }, targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { file: f.name, byApplicant: true } });
@@ -1571,11 +1710,13 @@ export default {
             <label class="btn btn-secondary mt-2 cursor-pointer"><span data-upload-label>${got ? 'Upload a different file' : 'Choose a new file to upload'}</span><input type="file" class="sr-only" data-correction-upload="/p/enrollment/correct/${esc(req.params.token)}/file/${i}" accept=".pdf,image/*"></label>
             <p class="mt-2 hidden text-sm" data-upload-status></p></section>`;
         }
-        const v = values[`f${i}`] ?? before ?? '';
+        const v = values[`f${i}`] ?? '';
+        const shown = /\b(id|identity|passport)\b.*\b(number|no)\b/i.test(field) && before ? String(before).replace(/^(.{2})(.+)(.{2})$/, (_, x, m, y) => x + '•'.repeat(m.length) + y) : before;
+        const wrote = before ? `<p class="mt-1 text-xs text-slate-500">You wrote: ${esc(shown)}</p>` : '';
         const input = field === 'Email' ? `<input type="email" name="f${i}" class="input mt-2" maxlength="254" value="${esc(v)}" required>`
-          : String(v).length > 60 || String(v).includes('\n') ? `<textarea name="f${i}" rows="4" maxlength="5000" class="input mt-2" required>${esc(v)}</textarea>`
+          : String(before ?? '').length > 60 || String(before ?? '').includes('\n') ? `<textarea name="f${i}" rows="4" maxlength="5000" class="input mt-2" required>${esc(v)}</textarea>`
             : `<input name="f${i}" class="input mt-2" maxlength="500" value="${esc(v)}" required>`;
-        return `<section class="rounded-lg border border-slate-200 p-4">${head}${input}</section>`;
+        return `<section class="rounded-lg border border-slate-200 p-4">${head}${wrote}${input}</section>`;
       });
       const expires = new Date(a.correction_expires_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
       res.status(error ? 400 : 200).send(page('Correct your application', `
@@ -1588,10 +1729,15 @@ export default {
           <button class="btn btn-primary">Send my corrections</button>
         </form>`, 'correction.js'));
     };
-    r.get('/correct/:token', (req, res) => showCorrection(req, res));
-    r.post('/correct/:token', (req, res) => {
+    r.get('/correct/:token', async (req, res) => {
       const a = findCorrection(req.params.token);
       if (!a) return res.status(404).send(goneCorrection());
+      if (await gate(req, res, a, 'correction')) showCorrection(req, res);
+    });
+    r.post('/correct/:token', async (req, res) => {
+      const a = findCorrection(req.params.token);
+      if (!a) return res.status(404).send(goneCorrection());
+      if (!(await gate(req, res, a, 'correction'))) return;
       const uploads = pendingUploads(a);
       const typed = {};
       const values = {};
@@ -1614,6 +1760,7 @@ export default {
       const a = findCorrection(req.params.token);
       const flag = a && flagsOf(a)[Number(req.params.i)];
       if (!flag || !isFileAnswer(answerOf(a, flag.field))) return res.status(404).json({ error: 'This link is no longer valid.' });
+      if (!unlocked(req, a)) return res.status(403).json(locked);
       if (!/\.(pdf|jpe?g|png|heic|heif|webp)$/i.test(String(req.query.name || ''))) return res.status(400).json({ error: 'Please upload a PDF or a photo (JPG, PNG or HEIC).' });
       let f;
       try { f = saveUpload(req, 'correction', a.id); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }

@@ -97,6 +97,13 @@ it stays deleted.
 
 Tracks each application from the moment it arrives until the student arrives.
 
+**Applicant pages are protected by an emailed code.** The private links in emails (correction, visa and arrival)
+open only after the applicant asks for a 6-digit code, which goes to the email address on the application, and enters
+it. A code works once, for 10 minutes, and is void after 5 wrong tries. At most one code a minute and five an hour can
+be sent. Once a code is entered, that browser stays unlocked for 30 minutes. The correction page shows only the marked
+answers, with ID and passport numbers partly hidden and earlier uploads by name only. Staff see in the history when
+the page was opened, and the applicant is emailed when their corrections arrive.
+
 1. **Awaiting processing.** Application emails are read from the applications mailbox (see below) and logged
    automatically; coordinators can also log one by hand. Each gets an intake reference such as `ENR-2026-0001`.
 2. **Verification.** The coordinator examines every answer and upload, and marks any that is invalid (with an
