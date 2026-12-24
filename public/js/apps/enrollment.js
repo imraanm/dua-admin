@@ -417,7 +417,7 @@ async function detailView(el, ctx, id) {
       <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
       <div class="flex flex-wrap justify-end gap-2">
         <button type="button" data-reapply class="btn btn-secondary text-rose-700" title="For an application that is clearly not genuine: no correction link is sent">${icon('x', 'size-4')} Fail and ask to re-apply</button>
-        <button type="submit" class="btn btn-primary">Submit verification</button>
+        <button type="submit" data-verify-submit class="btn btn-primary">Submit verification</button>
       </div>
     </form>` : a.correction ? html`
       <p class="text-sm text-slate-600">${statusBadge('Awaiting correction', 'gray')} <span class="ml-2">${by(v)}</span></p>
@@ -591,6 +591,9 @@ async function detailView(el, ctx, id) {
     b.querySelector('span').textContent = on_ ? 'Marked as invalid (undo)' : 'Mark as invalid';
     for (const c of ['text-rose-700', 'border-rose-400', 'bg-rose-100']) b.classList.toggle(c, on_);
     if (on_) $('[data-flag-reason]', d).focus();
+    // With anything marked, submitting emails the applicant a link to correct it: the button says so
+    const submit = $('[data-verify-submit]', el);
+    if (submit) submit.textContent = $$('[data-flag-field].is-flagged', el).length && a.email ? 'Send correction link to applicant' : 'Submit verification';
   });
 
   $('#verify-form', el)?.addEventListener('submit', async (e) => {
