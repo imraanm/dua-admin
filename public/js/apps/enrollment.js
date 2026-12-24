@@ -263,14 +263,18 @@ function answer(label, value, extra = '', wide = false, { a, canVerify = false, 
   const fixed = a?.corrections?.fields?.find((f) => f.field === label);
   const hint = a && a.status === 'awaiting_processing' ? unusual(label, raw, a) : null;
   return html`
-  <div class="${wide ? 'sm:col-span-2' : ''} ${flag ? 'rounded-md bg-rose-50 p-2 -m-2' : fixed ? 'rounded-md bg-amber-50 p-2 -m-2 ring-1 ring-amber-200' : ''}" data-flag-field="${canVerify ? label : ''}">
+  <div class="py-3 ${flag ? 'rounded-md bg-rose-50 px-2 -mx-2' : fixed ? 'rounded-md bg-amber-50 px-2 -mx-2 ring-1 ring-amber-200' : ''}" data-flag-field="${canVerify ? label : ''}">
+   <div class="flex items-start gap-4">
+    <div class="min-w-0 flex-1">
     <dt class="text-slate-500">${label}${fixed ? html` <span class="ml-1 text-xs font-medium text-amber-800">${icon('pencil', 'size-3 inline -mt-0.5')} Corrected by the applicant</span>` : ''}</dt><dd class="text-slate-900 break-words">${value}${extra}</dd>
     ${fixed ? html`<div class="mt-1 text-xs text-slate-600"><span class="text-slate-500">Before${fixed.reason ? ` (marked invalid: ${fixed.reason})` : ''}:</span> ${fixed.before == null || fixed.before === '' ? html`<span class="text-slate-400">none</span>` : html`<span class="line-through decoration-slate-400">${formValue(fixed.before, a)}</span>`}</div>` : ''}
     ${hint ? html`<p class="mt-1 text-xs text-amber-700">${icon('alert', 'size-3.5 inline -mt-0.5')} Looks unusual: ${hint}</p>` : ''}
     ${flag ? html`<p class="mt-1 text-xs text-rose-700">${icon('x', 'size-3.5 inline -mt-0.5')} Marked as invalid${flag.reason ? `: ${flag.reason}` : ''}</p>` : ''}
+    </div>
+    ${canVerify ? html`<button type="button" data-flag-toggle class="btn btn-secondary btn-sm shrink-0 hover:text-rose-700">${icon('x', 'size-3.5')} <span>Mark as invalid</span></button>` : ''}
+   </div>
     ${canVerify ? html`
-      <button type="button" data-flag-toggle class="btn btn-secondary btn-sm mt-2 hover:text-rose-700">${icon('x', 'size-3.5')} <span>Mark as invalid</span></button>
-      <div data-flag-box class="mt-1 hidden">
+      <div data-flag-box class="mt-2 hidden">
         <input data-flag-reason class="input py-1 text-xs" maxlength="300" placeholder="Why? (optional, included in the email to the applicant)">
       </div>` : ''}
   </div>`;
@@ -322,7 +326,7 @@ function detailCards(a, canEdit, { checks = [], canVerify = false, ctx } = {}) {
       answer('Email', a.email || '—', '', false, { a, canVerify: canVerify && a.locked }), answer('Phone', a.phone || '—', '', false, { a, canVerify: canVerify && a.locked }),
     ); // (the received date is shown under the applicant's name at the top)
   }
-  const dl = (rows) => html`<dl class="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2">${rows}</dl>`;
+  const dl = (rows) => html`<dl class="-my-3 divide-y divide-slate-100 text-sm">${rows}</dl>`;
   // The verification checks (being answered, or as answered) go in the card they are about
   const v = a.verification;
   const items = canVerify ? checks.map((c) => ({ c, card: checkCard(c) }))
@@ -581,7 +585,7 @@ async function detailView(el, ctx, id) {
   on(el, 'click', '[data-flag-toggle]', (_e, b) => {
     const d = b.closest('[data-flag-field]');
     const on_ = d.classList.toggle('is-flagged');
-    d.classList.toggle('bg-rose-50', on_); d.classList.toggle('rounded-md', on_); d.classList.toggle('p-2', on_); d.classList.toggle('-m-2', on_);
+    d.classList.toggle('bg-rose-50', on_); d.classList.toggle('rounded-md', on_); d.classList.toggle('px-2', on_); d.classList.toggle('-mx-2', on_);
     $('[data-flag-box]', d).classList.toggle('hidden', !on_);
     b.querySelector('span').textContent = on_ ? 'Marked as invalid (undo)' : 'Mark as invalid';
     for (const c of ['text-rose-700', 'border-rose-400', 'bg-rose-100']) b.classList.toggle(c, on_);
