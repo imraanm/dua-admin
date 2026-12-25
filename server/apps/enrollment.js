@@ -251,11 +251,13 @@ const activeChecks = () => db.prepare('SELECT * FROM enrollment_checks WHERE act
 
 /* ---------- shaping ---------- */
 
-const SELECT = `SELECT a.*, cu.name AS created_by_name, vu.name AS verified_by_name, du.name AS decided_by_name, ru.name AS returned_by_name, lu.name AS letter_by_name, au.name AS arrived_by_name
+const SELECT = `SELECT a.*, pu.name AS paper_sent_by_name, pr.name AS paper_returned_by_name, cu.name AS created_by_name, vu.name AS verified_by_name, du.name AS decided_by_name, ru.name AS returned_by_name, lu.name AS letter_by_name, au.name AS arrived_by_name
                 FROM enrollment_applications a
                 LEFT JOIN users cu ON cu.id = a.created_by
                 LEFT JOIN users vu ON vu.id = a.verified_by
                 LEFT JOIN users du ON du.id = a.decided_by
+                LEFT JOIN users pu ON pu.id = a.paper_sent_by
+                LEFT JOIN users pr ON pr.id = a.paper_returned_by
                 LEFT JOIN users ru ON ru.id = a.returned_by
                 LEFT JOIN users lu ON lu.id = a.letter_by
                 LEFT JOIN users au ON au.id = a.arrived_by`;
@@ -273,6 +275,7 @@ const shape = (a, { full = false } = {}) => ({
   visaStatus: a.visa_status, arrivalDate: a.arrival_date,
   returnedReason: a.status === 'awaiting_processing' && a.returned_at ? a.return_reason : null,
   source: a.source || 'manual',
+  paperWith: a.status === 'awaiting_approval' && a.paper_sent_at ? { approver: a.paper_approver, back: !!a.paper_returned_at } : null,
   unreadMessages: db.prepare("SELECT COUNT(*) AS n FROM enrollment_messages WHERE application_id = ? AND direction = 'in' AND read_at IS NULL").get(a.id).n,
   ...(full && {
     verification: a.verified_at ? {
@@ -284,7 +287,11 @@ const shape = (a, { full = false } = {}) => ({
     corrections: a.corrections ? { at: a.corrected_at, fields: JSON.parse(a.corrections) } : null,
     decision: a.decided_at ? {
       by: person(a.decided_by, a.decided_by_name), at: a.decided_at,
-      decision: a.status === 'rejected' ? 'rejected' : 'approved', comment: a.decision_comment,
+      decision: a.status === 'rejected' ? 'rejected' : 'approved', comment: a.decision_comment, onBehalfOf: a.decided_on_behalf_of || null,
+    } : null,
+    paper: a.paper_sent_at ? {
+      approver: a.paper_approver, sentAt: a.paper_sent_at, sentBy: person(a.paper_sent_by, a.paper_sent_by_name),
+      returnedAt: a.paper_returned_at, returnedBy: person(a.paper_returned_by, a.paper_returned_by_name),
     } : null,
     returned: a.returned_at ? { by: person(a.returned_by, a.returned_by_name), at: a.returned_at, reason: a.return_reason } : null,
     arrived: a.arrived_at ? { at: a.arrived_at, by: person(a.arrived_by, a.arrived_by_name) } : null,
@@ -1099,6 +1106,14 @@ export default {
     add('decided_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
     add('decided_at', 'TEXT');
     add('decision_comment', 'TEXT');
+    // When the Approver doesn't use the app: the coordinator gives them the printed application, gets it back, and
+    // records their decision on their behalf
+    add('paper_approver', 'TEXT');
+    add('paper_sent_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+    add('paper_sent_at', 'TEXT');
+    add('paper_returned_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+    add('paper_returned_at', 'TEXT');
+    add('decided_on_behalf_of', 'TEXT');
     add('returned_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
     add('returned_at', 'TEXT');
     add('return_reason', 'TEXT');
@@ -1466,7 +1481,8 @@ export default {
       const body = shape(a, { full: true });
       // Those who answer messages have now seen the applicant's replies (they show as new this once)
       if (canMessage(req)) db.prepare("UPDATE enrollment_messages SET read_at = ?, read_by = ? WHERE application_id = ? AND direction = 'in' AND read_at IS NULL").run(now(), req.user.id, a.id);
-      res.json({ visaStatuses: VISA_STATUSES, application: body, canMessage: canMessage(req), packDocuments: packDocuments().map(fileInfo), checks: activeChecks().map(checkShape), statuses: STATUSES, correctionDays: correctionDays() });
+      res.json({ visaStatuses: VISA_STATUSES, application: body, canMessage: canMessage(req),
+        approvers: req.can('enrollment.validate') ? usersWithPermission('enrollment.decide').map((uid) => db.prepare('SELECT id, name FROM users WHERE id = ?').get(uid)) : [], packDocuments: packDocuments().map(fileInfo), checks: activeChecks().map(checkShape), statuses: STATUSES, correctionDays: correctionDays() });
     });
 
     /** One PDF of the application's details and all its attachments, to print. */
@@ -1631,7 +1647,8 @@ export default {
         if (!reason) throw httpError(400, 'A reason is required when declining an application.');
         db.prepare(`UPDATE enrollment_applications SET status = 'awaiting_processing', returned_by = ?, returned_at = ?, return_reason = ?,
                     verified_by = NULL, verified_at = NULL, verification_checks = NULL, verification_note = NULL, verification_flags = NULL,
-                    decided_by = NULL, decided_at = NULL, decision_comment = NULL, updated_at = ? WHERE id = ?`).run(req.user.id, ts, reason, ts, a.id);
+                    decided_by = NULL, decided_at = NULL, decision_comment = NULL, decided_on_behalf_of = NULL, paper_approver = NULL, paper_sent_by = NULL, paper_sent_at = NULL,
+                    paper_returned_by = NULL, paper_returned_at = NULL, updated_at = ? WHERE id = ?`).run(req.user.id, ts, reason, ts, a.id);
         audit(req, 'enrollment.returned', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { reason, previous: { verifiedAt: a.verified_at, decidedAt: a.decided_at, approvalComment: a.decision_comment } } });
         for (const id of usersWithPermission('enrollment.validate')) {
           notify(id, { type: 'enrollment_returned', title: `Application ${a.application_number} (${a.applicant_name}) was sent back by the letter generator`, body: `Reason: ${reason}`, link: `#/app/enrollment/${a.id}` });
@@ -1674,18 +1691,49 @@ export default {
       res.json({ application: shape(after, { full: true }) });
     });
 
-    /** Approver: approve (comment optional) or reject (comment required; the applicant is emailed). */
-    r.post('/:id/decision', requirePerm('enrollment.decide'), async (req, res) => {
+    /* The Approver on paper: the coordinator prints the application and gives it to them, then gets it back */
+    r.post('/:id/paper/sent', requirePerm('enrollment.validate'), (req, res) => {
+      const a = load(req);
+      if (a.status !== 'awaiting_approval') throw httpError(409, 'Only applications awaiting approval can be given to the Approver.');
+      const approver = str(req.body?.approver, { field: 'Approver', max: 150, required: true });
+      const ts = now();
+      db.prepare('UPDATE enrollment_applications SET paper_approver = ?, paper_sent_by = ?, paper_sent_at = ?, paper_returned_by = NULL, paper_returned_at = NULL, updated_at = ? WHERE id = ?')
+        .run(approver, req.user.id, ts, ts, a.id);
+      audit(req, 'enrollment.paper_sent', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { approver } });
+      res.json({ application: shape(get(a.id), { full: true }) });
+    });
+    r.post('/:id/paper/returned', requirePerm('enrollment.validate'), (req, res) => {
+      const a = load(req);
+      if (a.status !== 'awaiting_approval') throw httpError(409, 'Only applications awaiting approval can be received back.');
+      if (!a.paper_sent_at) throw httpError(409, 'Record giving the printed application to the Approver first.');
+      const back = req.body?.received !== false;
+      const ts = now();
+      db.prepare('UPDATE enrollment_applications SET paper_returned_by = ?, paper_returned_at = ?, updated_at = ? WHERE id = ?').run(back ? req.user.id : null, back ? ts : null, ts, a.id);
+      audit(req, back ? 'enrollment.paper_returned' : 'enrollment.paper_returned_undone', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { approver: a.paper_approver } });
+      res.json({ application: shape(get(a.id), { full: true }) });
+    });
+
+    /**
+     * Approver: approve (comment optional) or reject (comment required; the applicant is emailed). A coordinator records
+     * the Approver's decision on their behalf once the printed application is back from them.
+     */
+    r.post('/:id/decision', async (req, res) => {
       const a = load(req);
       if (a.status !== 'awaiting_approval') throw httpError(409, 'Only applications awaiting approval can be approved or rejected.');
+      const onBehalf = !req.can('enrollment.decide') || req.body?.onBehalf === true;
+      if (onBehalf) {
+        if (!req.can('enrollment.validate')) throw httpError(403, 'You can’t approve or reject applications.');
+        if (!a.paper_returned_at) throw httpError(409, 'Tick that you received the application back from the Approver first.');
+      }
       const decision = oneOf(req.body?.decision, ['approve', 'reject'], 'Decision', null);
       if (!decision) throw httpError(400, 'Choose approve or reject.');
       const comment = str(req.body?.comment, { field: 'Comment', max: 2000 });
       if (decision === 'reject' && !comment) throw httpError(400, 'A reason is required when rejecting an application.');
       const ts = now();
-      db.prepare('UPDATE enrollment_applications SET status = ?, decided_by = ?, decided_at = ?, decision_comment = ?, updated_at = ? WHERE id = ?')
-        .run(decision === 'approve' ? 'awaiting_letter' : 'rejected', req.user.id, ts, comment, ts, a.id);
-      audit(req, decision === 'approve' ? 'enrollment.approved' : 'enrollment.rejected', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { comment } });
+      db.prepare('UPDATE enrollment_applications SET status = ?, decided_by = ?, decided_at = ?, decision_comment = ?, decided_on_behalf_of = ?, updated_at = ? WHERE id = ?')
+        .run(decision === 'approve' ? 'awaiting_letter' : 'rejected', req.user.id, ts, comment, onBehalf ? a.paper_approver : null, ts, a.id);
+      audit(req, decision === 'approve' ? 'enrollment.approved' : 'enrollment.rejected', { targetType: TARGET, targetId: a.id, targetLabel: label(a),
+        details: { comment, ...(onBehalf && { onBehalfOf: a.paper_approver }) } });
       if (decision === 'reject') await emailApplicant(get(a.id), 'rejected', { reason: comment });
       else {
         for (const id of usersWithPermission('enrollment.letters')) {

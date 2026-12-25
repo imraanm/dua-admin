@@ -492,3 +492,26 @@ test('failing an application and asking to re-apply gives it no number', async (
   assert.equal(f.application.applicationNumber, null);
   assert.match(f.application.emails[0].subject, /: ENR-\d{4}-\d{4}$/);
 });
+
+test('when the Approver uses paper, the coordinator records each step and the decision on their behalf', async () => {
+  const { applications: [mu] } = await call('GET', '/apps/enrollment?q=Musa');
+  const d = await call('GET', `/apps/enrollment/${mu.id}`);
+  assert.equal(d.application.status, 'awaiting_approval');
+  assert.ok(d.approvers.some((u) => u.name)); // offered as names to choose from
+  assert.equal((await call('POST', `/apps/enrollment/${mu.id}/decision`, { decision: 'approve', onBehalf: true })).status, 409); // not back yet
+  assert.equal((await call('POST', `/apps/enrollment/${mu.id}/paper/returned`, {})).status, 409); // not given yet
+  assert.equal((await call('POST', `/apps/enrollment/${mu.id}/paper/sent`, {})).status, 400); // approver needed
+  const sent = await call('POST', `/apps/enrollment/${mu.id}/paper/sent`, { approver: 'Moulana Yusuf' });
+  assert.equal(sent.application.paper.approver, 'Moulana Yusuf');
+  assert.equal(sent.application.paper.sentBy.name, 'Fatima Hendricks');
+  assert.equal((await call('GET', '/apps/enrollment?q=Musa')).applications[0].paperWith.back, false);
+  const back = await call('POST', `/apps/enrollment/${mu.id}/paper/returned`, {});
+  assert.ok(back.application.paper.returnedAt);
+  assert.equal((await call('POST', `/apps/enrollment/${mu.id}/decision`, { decision: 'reject', onBehalf: true })).status, 400); // reason needed
+  const ok = await call('POST', `/apps/enrollment/${mu.id}/decision`, { decision: 'approve', comment: 'Approved on paper', onBehalf: true });
+  assert.equal(ok.application.status, 'awaiting_letter');
+  assert.deepEqual([ok.application.decision.by.name, ok.application.decision.onBehalfOf], ['Fatima Hendricks', 'Moulana Yusuf']);
+  const { entries } = await call('GET', `/apps/enrollment/${mu.id}/history`);
+  assert.ok(['enrollment.paper_sent', 'enrollment.paper_returned'].every((x) => entries.some((e) => e.action === x)));
+  assert.equal(entries.find((e) => e.action === 'enrollment.approved').details.onBehalfOf, 'Moulana Yusuf');
+});

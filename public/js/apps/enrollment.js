@@ -140,7 +140,7 @@ async function listView(el, ctx) {
                 <td><div class="font-medium text-slate-900">${a.applicantName}${a.unreadMessages ? html` <span class="ml-1 inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-800">${icon('mail', 'size-3')} ${a.unreadMessages} new</span>` : ''}</div><div class="text-xs text-slate-500">${a.email || a.phone || ''}</div>
                   ${a.returnedReason ? html`<div class="mt-1 text-xs text-rose-700">${icon('alert', 'size-3.5 inline -mt-0.5')} Sent back: ${a.returnedReason}</div>` : ''}</td>
                 <td class="hidden sm:table-cell"><span class="font-mono text-xs ${a.applicationNumber ? 'text-slate-800' : 'text-slate-400'}">${a.applicationNumber || a.reference}</span></td>
-                <td>${status(a)}${late ? html`<div class="mt-1 text-xs text-rose-600">Waiting ${relTime(a.waitingSince).replace(' ago', '')}</div>` : ''}</td>
+                <td>${status(a)}${a.paperWith ? html`<div class="mt-1 text-xs text-slate-500">${icon('printer', 'size-3.5 inline -mt-0.5')} ${a.paperWith.back ? `Back from ${a.paperWith.approver}` : `On paper with ${a.paperWith.approver}`}</div>` : ''}${late ? html`<div class="mt-1 text-xs text-rose-600">Waiting ${relTime(a.waitingSince).replace(' ago', '')}</div>` : ''}</td>
                 <td class="hidden md:table-cell text-sm text-slate-600">${fmtDate(a.receivedOn)}</td>
               </tr>`;
             })}
@@ -377,6 +377,9 @@ function historyHtml(entries) {
     'enrollment.document_unclear': 'found an unclear ID or passport copy',
     'enrollment.correction_requested': 'marked answers as invalid and emailed the applicant a link to correct them',
     'enrollment.corrected': 'corrected their application',
+    'enrollment.paper_sent': 'printed the application and gave it to the Approver',
+    'enrollment.paper_returned': 'received the printed application back from the Approver',
+    'enrollment.paper_returned_undone': 'undid receiving the printed application back',
     'enrollment.message_in': 'replied by email',
     'enrollment.message_out': 'wrote to the applicant',
     'enrollment.message_filed': 'filed a reply under this application',
@@ -398,6 +401,8 @@ function historyHtml(entries) {
         ${d.changes ? html`<ul class="mt-1 space-y-0.5 text-xs text-slate-600">${Object.entries(d.changes).map(([k, c]) => html`
           <li><span class="text-slate-500">${FIELD[k] || k}:</span> ${val(k, c.from)} <span class="text-slate-400">→</span> <span class="font-medium text-slate-800">${val(k, c.to)}</span></li>`)}</ul>` : ''}
         ${d.applicationNumber && (e.action === 'enrollment.verified' || e.action === 'enrollment.correction_requested') ? html`<p class="mt-0.5 text-xs text-slate-500">Application number ${d.applicationNumber}</p>` : ''}
+        ${d.onBehalfOf ? html`<p class="mt-0.5 text-xs text-slate-500">On behalf of ${d.onBehalfOf} (on paper)</p>` : ''}
+        ${d.approver && e.action.startsWith('enrollment.paper_') ? html`<p class="mt-0.5 text-xs text-slate-500">Approver: ${d.approver}</p>` : ''}
         ${d.failed?.length ? html`<p class="mt-0.5 text-xs text-slate-500">Not fine: ${d.failed.join(', ')}</p>` : ''}
         ${d.note || d.comment || d.reason ? html`<blockquote class="mt-1 border-l-2 border-slate-200 pl-3 text-xs whitespace-pre-line text-slate-600">${d.note || d.comment || d.reason}</blockquote>` : ''}
         ${d.reference && e.action === 'enrollment.pack_sent' ? html`<p class="mt-0.5 text-xs text-slate-500">ATII reference ${d.reference} · ${(d.documents || []).join(', ')}</p>` : ''}
@@ -442,7 +447,7 @@ function conversationHtml(a) {
 }
 
 async function detailView(el, ctx, id) {
-  const { application: a, checks, packDocuments, visaStatuses, correctionDays, canMessage } = await api.get(`/apps/enrollment/${id}`);
+  const { application: a, checks, packDocuments, visaStatuses, correctionDays, canMessage, approvers = [] } = await api.get(`/apps/enrollment/${id}`);
   ctx.setTitle(`${a.applicationNumber || a.reference} · ${a.applicantName}`);
   const reload = () => detailView(el, ctx, id);
   const canEdit = ctx.can('enrollment.edit') && a.status === 'awaiting_processing';
@@ -473,6 +478,46 @@ async function detailView(el, ctx, id) {
     : html`<p class="text-sm text-slate-500">Not verified yet. An Application Coordinator verifies it.</p>`);
 
   const d = a.decision;
+  // When the Approver doesn't use the app: the coordinator prints it, gives it to them, gets it back and records their decision
+  const p = a.paper;
+  const paperBody = a.status === 'awaiting_approval' && ctx.can('enrollment.validate') ? html`
+    <div class="mt-4 border-t border-slate-200 pt-4">
+      <h3 class="text-sm font-semibold text-slate-900">If the Approver is using paper</h3>
+      <p class="mt-1 text-sm text-slate-600">Print the application, give it to the Approver, and record their decision here once you have it back. The Approver can still approve or reject it in the app at any time.</p>
+      <ol class="mt-3 space-y-4 text-sm">
+        <li>
+          <p class="font-medium text-slate-800">1. Print and give it to the Approver</p>
+          ${p ? html`<p class="mt-1 text-slate-600">${icon('check', 'size-4 inline -mt-0.5 text-emerald-600')} Given to <span class="font-medium">${p.approver}</span> by ${by({ by: p.sentBy, at: p.sentAt })}</p>` : ''}
+          <form id="paper-sent-form" class="mt-2 flex flex-col gap-2 sm:flex-row sm:items-end" novalidate>
+            <a href="/api/apps/enrollment/${a.id}/print.pdf" target="_blank" rel="noopener" class="btn btn-secondary">${icon('printer', 'size-4')} Print the application</a>
+            <label class="block flex-1"><span class="label">Approver</span>
+              <input name="approver" class="input" list="approver-names" maxlength="150" value="${p?.approver || (approvers.length === 1 ? approvers[0].name : '')}" placeholder="The Approver’s name">
+              <datalist id="approver-names">${approvers.map((u) => html`<option value="${u.name}"></option>`)}</datalist></label>
+            <button type="submit" class="btn btn-secondary">${p ? 'Given again' : 'Mark as given to the Approver'}</button>
+          </form>
+          <div data-error class="mt-2 hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700"></div>
+        </li>
+        ${p ? html`
+        <li>
+          <p class="font-medium text-slate-800">2. Receive it back</p>
+          <label class="mt-1 flex items-center gap-2"><input type="checkbox" data-paper-back class="size-4 rounded border-slate-300" ${p.returnedAt ? 'checked' : ''}> I received the application back from ${p.approver}</label>
+          ${p.returnedAt ? html`<p class="mt-1 text-slate-600">Received by ${by({ by: p.returnedBy, at: p.returnedAt })}</p>` : ''}
+        </li>` : ''}
+        ${p?.returnedAt ? html`
+        <li>
+          <p class="font-medium text-slate-800">3. Record ${p.approver}’s decision</p>
+          <form id="behalf-form" class="mt-2 space-y-3" novalidate>
+            <label class="block"><span class="label">Comment <span class="opt">(optional when approved; the reason is required when rejected and is included in the email to the applicant)</span></span><textarea name="comment" class="input" rows="3" maxlength="2000"></textarea></label>
+            <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700"></div>
+            <div class="flex flex-wrap justify-end gap-2">
+              <button type="button" data-behalf="reject" class="btn btn-secondary text-rose-700">${icon('x', 'size-4')} Rejected by ${p.approver}</button>
+              <button type="button" data-behalf="approve" class="btn btn-primary">${icon('check', 'size-4')} Approved by ${p.approver}</button>
+            </div>
+          </form>
+        </li>` : ''}
+      </ol>
+    </div>` : '';
+
   const decisionBody = canDecide ? html`
     <form id="decide-form" class="space-y-4" novalidate>
       <label class="block"><span class="label">Comment <span class="opt">(optional when approving; required when rejecting; a rejection reason is included in the email to the applicant)</span></span><textarea name="comment" class="input" rows="3" maxlength="2000"></textarea></label>
@@ -482,8 +527,9 @@ async function detailView(el, ctx, id) {
         <button type="button" data-decide="approve" class="btn btn-primary">${icon('check', 'size-4')} Approve</button>
       </div>
     </form>` : d ? html`
-      <p class="text-sm text-slate-600">${d.decision === 'approved' ? statusBadge('Approved', 'green') : statusBadge('Rejected', 'red')} <span class="ml-2">${by(d)}</span></p>
+      <p class="text-sm text-slate-600">${d.decision === 'approved' ? statusBadge('Approved', 'green') : statusBadge('Rejected', 'red')} <span class="ml-2">${by(d)}</span>${d.onBehalfOf ? html` <span class="text-slate-500">on behalf of <span class="font-medium text-slate-700">${d.onBehalfOf}</span>, on paper</span>` : ''}</p>
       ${d.comment ? html`<blockquote class="mt-3 border-l-2 border-slate-200 pl-3 text-sm whitespace-pre-line text-slate-600">${d.comment}</blockquote>` : ''}`
+    : a.status === 'awaiting_approval' ? html`<p class="text-sm text-slate-500">Waiting for the Approver.</p>`
     : html`<p class="text-sm text-slate-500">${a.status === 'failed_validation' ? 'Not sent for approval: it failed verification.' : 'Waiting for verification first.'}</p>`;
 
   const letterBody = canLetter ? html`
@@ -589,7 +635,7 @@ async function detailView(el, ctx, id) {
             <h3 class="mb-3 text-sm font-semibold text-slate-900">${canVerify ? 'Submit verification' : '1. Verification (Application Coordinator)'}</h3>
             ${verificationFooter()}
           </div>`)}
-        ${section('2. Approval (Approver)', decisionBody, canDecide ? 'ring-2 ring-brand-200' : '')}
+        ${section('2. Approval (Approver)', html`${decisionBody}${paperBody}`, canDecide || paperBody ? 'ring-2 ring-brand-200' : '')}
         ${a.status !== 'rejected' && a.status !== 'failed_validation' ? section('3. ATII letter and application pack (ATII Letter Generator)', letterBody, canLetter ? 'ring-2 ring-brand-200' : '') : ''}
         ${vi ? section('4. Visa, arrival date and arrival', visaBody) : ''}
       </div>
@@ -710,6 +756,29 @@ async function detailView(el, ctx, id) {
     if (reject && !f.comment.value.trim()) { const err = $('[data-error]', f); err.textContent = 'A reason is required when rejecting an application.'; err.classList.remove('hidden'); f.comment.focus(); return; }
     if (reject && !(await confirmDialog({ title: 'Reject application?', message: 'The applicant will be emailed that the application has been declined.', confirmLabel: 'Reject' }))) return;
     if (await submitting(f, () => api.post(`/apps/enrollment/${id}/decision`, { decision: b.dataset.decide, comment: f.comment.value }))) {
+      toast(reject ? 'Rejected; the applicant has been emailed.' : 'Approved and sent to the letter generator.'); reload();
+    }
+  });
+
+  $('#paper-sent-form', el)?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const box = f.parentElement.querySelector('[data-error]');
+    box.classList.add('hidden');
+    try { await api.post(`/apps/enrollment/${id}/paper/sent`, { approver: f.approver.value }); toast('Recorded as given to the Approver.'); reload(); }
+    catch (err) { box.textContent = err.message; box.classList.remove('hidden'); }
+  });
+  $('[data-paper-back]', el)?.addEventListener('change', async (e) => {
+    try { await api.post(`/apps/enrollment/${id}/paper/returned`, { received: e.target.checked }); toast(e.target.checked ? 'Recorded as received back.' : 'Undone.'); reload(); }
+    catch (err) { toast(err.message, 'error'); e.target.checked = !e.target.checked; }
+  });
+  on(el, 'click', '[data-behalf]', async (_e, b) => {
+    const f = $('#behalf-form', el);
+    const reject = b.dataset.behalf === 'reject';
+    if (reject && !f.comment.value.trim()) { const err = $('[data-error]', f); err.textContent = 'A reason is required when the application is rejected.'; err.classList.remove('hidden'); f.comment.focus(); return; }
+    if (!(await confirmDialog({ title: reject ? `Record that ${a.paper.approver} rejected it?` : `Record that ${a.paper.approver} approved it?`,
+      message: reject ? 'The applicant will be emailed that the application has been declined.' : 'It goes to the ATII Letter Generator next.', confirmLabel: reject ? 'Reject' : 'Approve' }))) return;
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/decision`, { decision: b.dataset.behalf, comment: f.comment.value, onBehalf: true }))) {
       toast(reject ? 'Rejected; the applicant has been emailed.' : 'Approved and sent to the letter generator.'); reload();
     }
   });

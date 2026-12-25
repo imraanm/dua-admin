@@ -289,7 +289,7 @@ test('the approver must give a reason to reject; the applicant is emailed with i
   const c = (await coord.post('/apps/enrollment', { applicantName: 'Rashid Reject', email: 'rashid@example.com' })).application;
   const { checks } = await coord.get(`/apps/enrollment/${c.id}`);
   await coord.post(`/apps/enrollment/${c.id}/verify`, { checks: Object.fromEntries(checks.map((x) => [x.id, true])) });
-  assert.equal((await coord.post(`/apps/enrollment/${c.id}/decision`, { decision: 'reject', comment: 'x' })).status, 403);
+  assert.equal((await coord.post(`/apps/enrollment/${c.id}/decision`, { decision: 'reject', comment: 'x' })).status, 409); // a coordinator only records a paper decision, once it is back
   assert.equal((await appr.post(`/apps/enrollment/${c.id}/decision`, { decision: 'reject' })).status, 400);
   const r = (await appr.post(`/apps/enrollment/${c.id}/decision`, { decision: 'reject', comment: 'Places are full for this intake.' })).application;
   assert.equal(r.status, 'rejected');
