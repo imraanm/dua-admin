@@ -169,6 +169,8 @@ before(async () => {
       ...process.env, PORT: String(PORT), DATA_DIR, APP_URL: BASE, SMTP_HOST: '', JOBS_DISABLED: 'true',
       ENROLLMENT_IMAP_HOST: '127.0.0.1', ENROLLMENT_IMAP_PORT: String(IMAP_PORT), ENROLLMENT_IMAP_SECURE: 'false',
       ENROLLMENT_IMAP_USER: 'testuser', ENROLLMENT_IMAP_PASS: 'testpass',
+      // Applicants' replies: the same test server, another folder
+      ENROLLMENT_REPLIES_IMAP_USER: 'testuser', ENROLLMENT_REPLIES_IMAP_PASS: 'testpass', ENROLLMENT_REPLIES_IMAP_MAILBOX: 'Feedback', ENROLLMENT_REPLIES_IMAP_PROCESSED: 'FeedbackDone',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -392,4 +394,91 @@ test('with nothing marked as not valid, verifying passes without any checks', as
   const r = await call('POST', `/apps/enrollment/${m.id}/verify`, { checks: {} });
   assert.equal(r.application.status, 'awaiting_approval');
   assert.match(r.application.applicationNumber, /^\d{4}-\d{4}$/);
+});
+
+/* ---------- the conversation with the applicant ---------- */
+
+const header = (mail, name) => new RegExp(`^${name}: (.+)$`, 'mi').exec(mail)?.[1].trim();
+const lastMail = (addr) => outbox(addr).filter((m) => !/^Subject: Your code: /m.test(m)).pop();
+
+test('applicants’ replies are filed under their application; staff answer, log calls and file the rest by hand', async () => {
+  const { applications: [h] } = await call('GET', '/apps/enrollment?q=Hamza');
+  const { applications: [y] } = await call('GET', '/apps/enrollment?q=yusuf.testman');
+  const { applications: [mu] } = await call('GET', '/apps/enrollment?q=Musa');
+
+  // A staff member writes: emailed in the application's conversation, signed with their name
+  const before = header(lastMail('hamza@example.com'), 'Message-ID');
+  const sent = await call('POST', `/apps/enrollment/${h.id}/messages`, { body: 'Please send a clearer copy of your passport.' });
+  assert.equal(sent.status, 201);
+  const out = sent.application.emails.find((e) => e.kind === 'message');
+  assert.equal(out.by.name, 'Fatima Hendricks');
+  assert.match(out.body, /^Dear Hamza Ally,\n\nPlease send a clearer copy of your passport\.\n[\s\S]*Kind regards,\nFatima Hendricks\n/);
+  assert.equal((await call('POST', `/apps/enrollment/${h.id}/messages`, { body: ' ' })).status, 400);
+  await new Promise((res) => setTimeout(res, 100));
+  const staffMail = lastMail('hamza@example.com');
+  assert.match(staffMail, /^Subject: Your application to .+: ENR-/m);
+  assert.equal(header(staffMail, 'In-Reply-To'), before);
+  const staffId = header(staffMail, 'Message-ID');
+
+  // The applicant (and others) reply to the feedback mailbox
+  const reply = [
+    'From: Hamza Ally <Hamza@Example.com>', 'To: feedback@institution.example', `Subject: Re: ${header(staffMail, 'Subject')}`,
+    'Message-ID: <reply-1@example.com>', `In-Reply-To: ${staffId}`, `References: ${before} ${staffId}`, 'Date: Fri, 25 Dec 2026 09:00:00 +0200',
+    'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary="b2"', '',
+    '--b2', 'Content-Type: text/plain; charset=utf-8', '', 'Here is a better copy.', '', 'On Thu, 24 Dec 2026, Institution wrote:', '> Please send a clearer copy', '',
+    '--b2', 'Content-Type: application/pdf; name="passport2.pdf"', 'Content-Disposition: attachment; filename="passport2.pdf"', 'Content-Transfer-Encoding: base64', '',
+    Buffer.from('%PDF passport two').toString('base64'), '--b2--', '',
+  ].join('\r\n');
+  const byRef = `From: Parent <parent@example.com>\r\nSubject: Re: my son's application ${y.reference}\r\nMessage-ID: <reply-2@example.com>\r\nDate: Fri, 25 Dec 2026 09:05:00 +0200\r\n\r\nWhen will we hear back?\r\n`;
+  const stranger = 'From: Someone <stranger@example.com>\r\nSubject: Question\r\nMessage-ID: <reply-3@example.com>\r\nDate: Fri, 25 Dec 2026 09:10:00 +0200\r\n\r\nI applied last week, did you get it?\r\n';
+  const c = new ImapFlow({ host: '127.0.0.1', port: IMAP_PORT, secure: false, auth: { user: 'testuser', pass: 'testpass' }, logger: false });
+  await c.connect();
+  await c.mailboxCreate('Feedback');
+  for (const m of [reply, byRef, stranger, reply]) await c.append('Feedback', m); // the first one twice
+  const r = await call('POST', '/apps/enrollment/replies/check');
+  assert.equal(r.result.ok, true, r.result.error);
+  assert.deepEqual({ f: r.result.filed, u: r.result.unassigned, d: r.result.duplicates }, { f: 2, u: 1, d: 1 });
+  assert.equal((await c.status('Feedback', { messages: true })).messages, 0);
+  assert.equal((await c.status('FeedbackDone', { messages: true })).messages, 4);
+  await c.logout();
+
+  // Filed by the email it answers: the new part shows, the quoted email is kept, the attachment opens; new until seen
+  const list = await call('GET', '/apps/enrollment?q=Hamza');
+  assert.equal(list.applications[0].unreadMessages, 1);
+  assert.equal(list.replies.unassigned, 1);
+  assert.ok((await call('GET', '/notifications')).notifications.some((x) => x.type === 'enrollment_message'));
+  let a = (await call('GET', `/apps/enrollment/${h.id}`)).application;
+  const got = a.messages.find((m) => m.direction === 'in');
+  assert.equal(got.body, 'Here is a better copy.');
+  assert.match(got.fullText, /> Please send a clearer copy/);
+  assert.equal(got.unread, true);
+  assert.equal(got.matchedBy, 'reply');
+  assert.equal(await (await fetch(`${BASE}/api/apps/enrollment/files/${got.attachments[0].id}`, { headers: { Cookie: cookie } })).text(), '%PDF passport two');
+  a = (await call('GET', `/apps/enrollment/${h.id}`)).application;
+  assert.equal(a.messages.find((m) => m.direction === 'in').unread, false);
+  assert.equal((await call('GET', `/apps/enrollment/${y.id}`)).application.messages[0].matchedBy, 'reference');
+
+  // The next staff email answers the applicant's reply
+  await call('POST', `/apps/enrollment/${h.id}/messages`, { body: 'Received, Jazakallah Khayran.' });
+  await new Promise((res) => setTimeout(res, 100));
+  assert.equal(header(lastMail('hamza@example.com'), 'In-Reply-To'), '<reply-1@example.com>');
+
+  // A phone call is logged as a note
+  const n = await call('POST', `/apps/enrollment/${h.id}/notes`, { kind: 'phone', body: 'Called about the visa appointment.' });
+  assert.equal(n.status, 201);
+  const note = n.application.messages.find((m) => m.direction === 'note');
+  assert.deepEqual([note.kind, note.body, note.by.name], ['phone', 'Called about the visa appointment.', 'Fatima Hendricks']);
+  const { entries } = await call('GET', `/apps/enrollment/${h.id}/history`);
+  assert.ok(['enrollment.message_out', 'enrollment.message_in', 'enrollment.contact_note'].every((x) => entries.some((e) => e.action === x)));
+
+  // The reply nobody could match is filed by hand
+  const { messages } = await call('GET', '/apps/enrollment/replies');
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].fromEmail, 'stranger@example.com');
+  assert.equal((await call('POST', `/apps/enrollment/replies/${messages[0].id}/assign`, { application: 'ENR-1999-9999' })).status, 400);
+  const musa = (await call('GET', `/apps/enrollment/${mu.id}`)).application;
+  assert.equal((await call('POST', `/apps/enrollment/replies/${messages[0].id}/assign`, { application: musa.applicationNumber })).application.id, mu.id);
+  assert.equal((await call('GET', `/apps/enrollment/${mu.id}`)).application.messages[0].matchedBy, 'staff');
+  assert.equal((await call('POST', `/apps/enrollment/replies/${messages[0].id}/dismiss`, {})).status, 409);
+  assert.equal((await call('GET', '/apps/enrollment/replies')).messages.length, 0);
 });

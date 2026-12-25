@@ -104,6 +104,15 @@ be sent. Once a code is entered, that browser stays unlocked for 30 minutes. The
 answers, with ID and passport numbers partly hidden and earlier uploads by name only. Staff see in the history when
 the page was opened, and the applicant is emailed when their corrections arrive.
 
+**Every conversation with the applicant happens in the app.** Each application has a *Messages* card with the
+whole conversation: the app's emails, messages staff write there (emailed from the app and signed with the staff
+member's name), the applicant's replies, and notes of phone calls. Every email to an applicant has the same subject
+and answers the one before it, so the applicant sees one conversation, and asks them to reply to the feedback mailbox
+(`ENROLLMENT_REPLY_TO`). Only the app reads that mailbox (`ENROLLMENT_REPLIES_IMAP_USER` / `_PASS`): it files each
+reply under its application by the email it answers, then the `ENR-` reference in the subject, then the sender's
+address (when only one application has it). Replies it can't match are listed under *Replies to file*, where a
+coordinator files them by reference or number, or dismisses them. New replies are marked on the list and notified.
+
 1. **Awaiting processing.** Application emails are read from the applications mailbox (see below) and logged
    automatically; coordinators can also log one by hand. Each gets an intake reference such as `ENR-2026-0001`.
 2. **Verification.** The coordinator examines every answer and upload, and marks any that is invalid (with an

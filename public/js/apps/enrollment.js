@@ -12,7 +12,7 @@ import { pageHeader, statusBadge, badge, fmtDate, fmtDateTime, relTime, emptySta
 const TONE = { awaiting_processing: 'amber', awaiting_correction: 'gray', awaiting_approval: 'blue', awaiting_letter: 'violet', pack_sent: 'blue', arrived: 'green', rejected: 'red', failed_validation: 'red' };
 const FIELD = { applicantName: 'Applicant', email: 'Email', phone: 'Phone', receivedOn: 'Received on', notes: 'Notes' };
 const EMAIL_STATUS = { sent: ['Sent', 'green'], saved: ['Saved, not sent (email not set up)', 'amber'], failed: ['Failed', 'red'], no_address: ['Not sent: no email address', 'amber'] };
-const EMAIL_KIND = { access_code: 'Code to open their page', correction_received: 'Corrections received', correction_request: 'Correction link', correction_reminder: 'Correction reminder', failed_validation: 'Failed verification', rejected: 'Rejected', pack: 'Application pack', visa_followup: 'Visa follow-up', arrival: 'Arrival date and visa' };
+const EMAIL_KIND = { message: 'Message from staff', access_code: 'Code to open their page', correction_received: 'Corrections received', correction_request: 'Correction link', correction_reminder: 'Correction reminder', failed_validation: 'Failed verification', rejected: 'Rejected', pack: 'Application pack', visa_followup: 'Visa follow-up', arrival: 'Arrival date and visa' };
 // A form answer; a file answer reads "name (https://link)" and becomes a link to the file on the website
 // Opens the copy saved from the email when there is one, otherwise the file on the website.
 const formValue = (v, a) => html`${String(v).split('\n').map((line) => {
@@ -94,7 +94,7 @@ async function listView(el, ctx) {
   const st = ctx.query.status ?? defaultStatus(ctx);
   const q = ctx.query.q || '';
   const params = new URLSearchParams({ ...(st && { status: st }), ...(q && { q }) });
-  const { applications, statuses, counts, reminderAfterHours, mail } = await api.get(`/apps/enrollment${params.size ? `?${params}` : ''}`);
+  const { applications, statuses, counts, reminderAfterHours, mail, replies } = await api.get(`/apps/enrollment${params.size ? `?${params}` : ''}`);
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   const canCreate = ctx.can('enrollment.create');
   const go = (next) => {
@@ -108,8 +108,10 @@ async function listView(el, ctx) {
     ${pageHeader('Enrollment Applications', 'Applications sent to the institution.', html`
       ${ctx.can('enrollment.settings') ? html`<a href="#/app/enrollment/settings" class="btn btn-secondary">${icon('admin', 'size-4')} Settings</a>` : ''}
       ${mail ? html`<a href="#/app/enrollment/inbox" class="btn btn-secondary">${icon('mail', 'size-4')} Applications mailbox</a>` : ''}
+      ${replies ? html`<a href="#/app/enrollment/replies" class="btn btn-secondary">${icon('mail', 'size-4')} Replies to file${replies.unassigned ? ` (${replies.unassigned})` : ''}</a>` : ''}
       ${canCreate ? html`<button data-action="new" class="btn btn-primary">${icon('plus', 'size-4')} Log application</button>` : ''}`)}
     ${mail?.attention ? html`<a href="#/app/enrollment/inbox" class="mb-4 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 hover:bg-amber-100">${icon('mail', 'size-4')} ${mail.attention} application email${mail.attention === 1 ? '' : 's'} could not be read automatically and need${mail.attention === 1 ? 's' : ''} your attention.</a>` : ''}
+    ${replies?.unassigned ? html`<a href="#/app/enrollment/replies" class="mb-4 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 hover:bg-amber-100">${icon('mail', 'size-4')} ${replies.unassigned} applicant repl${replies.unassigned === 1 ? 'y' : 'ies'} couldn’t be matched to an application. File ${replies.unassigned === 1 ? 'it' : 'them'} by hand.</a>` : ''}
     <div class="mb-4 flex flex-col gap-3 xl:flex-row xl:items-center">
       <div class="flex flex-wrap gap-1.5">
         ${[...statuses.map((s) => ({ ...s, n: counts[s.key] ?? 0 })), { key: '', label: 'All', n: total }].map((s) => html`
@@ -130,7 +132,7 @@ async function listView(el, ctx) {
               const late = a.waitingSince && waitedHours(a.waitingSince) >= reminderAfterHours;
               return html`
               <tr data-open="${a.id}" class="cursor-pointer hover:bg-slate-50">
-                <td><div class="font-medium text-slate-900">${a.applicantName}</div><div class="text-xs text-slate-500">${a.email || a.phone || ''}</div>
+                <td><div class="font-medium text-slate-900">${a.applicantName}${a.unreadMessages ? html` <span class="ml-1 inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-800">${icon('mail', 'size-3')} ${a.unreadMessages} new</span>` : ''}</div><div class="text-xs text-slate-500">${a.email || a.phone || ''}</div>
                   ${a.returnedReason ? html`<div class="mt-1 text-xs text-rose-700">${icon('alert', 'size-3.5 inline -mt-0.5')} Sent back: ${a.returnedReason}</div>` : ''}</td>
                 <td class="hidden sm:table-cell"><span class="font-mono text-xs ${a.applicationNumber ? 'text-slate-800' : 'text-slate-400'}">${a.applicationNumber || a.reference}</span></td>
                 <td>${status(a)}${late ? html`<div class="mt-1 text-xs text-rose-600">Waiting ${relTime(a.waitingSince).replace(' ago', '')}</div>` : ''}</td>
@@ -370,6 +372,10 @@ function historyHtml(entries) {
     'enrollment.document_unclear': 'found an unclear ID or passport copy',
     'enrollment.correction_requested': 'marked answers as invalid and emailed the applicant a link to correct them',
     'enrollment.corrected': 'corrected their application',
+    'enrollment.message_in': 'replied by email',
+    'enrollment.message_out': 'wrote to the applicant',
+    'enrollment.message_filed': 'filed a reply under this application',
+    'enrollment.contact_note': 'logged a phone call or contact',
     'enrollment.applicant_opened': 'entered the emailed code and opened their page',
     'enrollment.correction_expired': 'expired before the applicant corrected it: the application failed verification',
     'enrollment.correction_cancelled': 'failed the application instead of waiting for corrections, and asked the applicant to re-apply',
@@ -399,8 +405,39 @@ function historyHtml(entries) {
   })}</ol>`;
 }
 
+/** The whole conversation with the applicant: the app's emails, staff messages, the applicant's replies and phone notes. */
+function conversationHtml(a) {
+  const items = [
+    ...a.emails.map((m) => ({ ...m, type: m.kind === 'message' ? 'staff' : 'auto' })),
+    ...a.messages.map((m) => ({ ...m, type: m.direction === 'in' ? 'in' : 'note' })),
+  ].sort((x, y) => String(x.at).localeCompare(String(y.at)));
+  if (!items.length) return html`<p class="text-sm text-slate-500">No messages yet.</p>`;
+  const bubble = {
+    auto: 'border-slate-200 bg-white', staff: 'border-brand-200 bg-brand-50/60', in: 'border-emerald-200 bg-emerald-50/60', note: 'border-amber-200 bg-amber-50/60',
+  };
+  return html`<ul class="space-y-3" data-conversation>${items.map((m) => html`
+    <li class="rounded-lg border px-3 py-2 text-sm ${bubble[m.type]}">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="font-medium text-slate-900">${m.type === 'auto' ? EMAIL_KIND[m.kind] || m.kind
+          : m.type === 'staff' ? `${m.by?.name || 'Staff'} wrote`
+          : m.type === 'in' ? `${a.applicantName} replied`
+          : `${m.kind === 'other' ? 'Note' : 'Phone call'} logged by ${m.by?.name || 'staff'}`}</span>
+        ${m.type === 'auto' || m.type === 'staff' ? (m.status === 'sent' ? '' : badge(...(EMAIL_STATUS[m.status] || [m.status, 'gray']))) : ''}
+        ${m.unread ? badge('New', 'green') : ''}
+      </div>
+      <div class="text-xs text-slate-500">${fmtDateTime(m.at)}${m.type === 'in' && m.fromEmail && m.fromEmail !== (a.email || '').toLowerCase() ? ` · from ${m.fromEmail}` : ''}${m.type === 'auto' && m.to ? ` · to ${m.to}` : ''}</div>
+      ${m.error && m.status === 'failed' ? html`<div class="text-xs text-rose-700">${m.error}</div>` : ''}
+      ${m.type === 'auto' ? html`
+        ${m.attachments?.length ? html`<div class="text-xs text-slate-500">${icon('paperclip', 'size-3 inline -mt-0.5')} ${m.attachments.join(', ')}</div>` : ''}
+        <details class="mt-1 text-xs text-slate-600"><summary class="cursor-pointer">Show the email</summary><p class="mt-1 font-medium">${m.subject}</p><p class="mt-1 whitespace-pre-line">${m.body}</p></details>`
+      : html`<p class="mt-1 whitespace-pre-line text-slate-700">${m.body || '(empty)'}</p>
+        ${m.attachments?.length ? html`<div class="mt-1 space-y-0.5 text-xs">${m.attachments.map((f) => html`<div>${icon('paperclip', 'size-3 inline -mt-0.5 text-slate-400')} ${fileLink(f)}</div>`)}</div>` : ''}
+        ${m.fullText ? html`<details class="mt-1 text-xs text-slate-600"><summary class="cursor-pointer">Show the whole email</summary><p class="mt-1 whitespace-pre-line">${m.fullText}</p></details>` : ''}`}
+    </li>`)}</ul>`;
+}
+
 async function detailView(el, ctx, id) {
-  const { application: a, checks, packDocuments, visaStatuses, correctionDays } = await api.get(`/apps/enrollment/${id}`);
+  const { application: a, checks, packDocuments, visaStatuses, correctionDays, canMessage } = await api.get(`/apps/enrollment/${id}`);
   ctx.setTitle(`${a.applicationNumber || a.reference} · ${a.applicantName}`);
   const reload = () => detailView(el, ctx, id);
   const canEdit = ctx.can('enrollment.edit') && a.status === 'awaiting_processing';
@@ -552,14 +589,28 @@ async function detailView(el, ctx, id) {
         ${vi ? section('4. Visa, arrival date and arrival', visaBody) : ''}
       </div>
       <div class="space-y-4">
-        ${section('Emails to the applicant', a.emails.length ? html`<ul class="space-y-3">${a.emails.map((m) => html`
-          <li class="text-sm">
-            <div class="flex flex-wrap items-center gap-2"><span class="font-medium">${EMAIL_KIND[m.kind] || m.kind}</span>${badge(...(EMAIL_STATUS[m.status] || [m.status, 'gray']))}</div>
-            <div class="text-xs text-slate-500">${fmtDateTime(m.at)}${m.to ? ` · to ${m.to}` : ''}</div>
-            ${m.error && m.status === 'failed' ? html`<div class="text-xs text-rose-700">${m.error}</div>` : ''}
-            ${m.attachments?.length ? html`<div class="text-xs text-slate-500">${icon('paperclip', 'size-3 inline -mt-0.5')} ${m.attachments.join(', ')}</div>` : ''}
-            <details class="mt-1 text-xs text-slate-600"><summary class="cursor-pointer">Show the email</summary><p class="mt-1 font-medium">${m.subject}</p><p class="mt-1 whitespace-pre-line">${m.body}</p></details>
-          </li>`)}</ul>` : html`<p class="text-sm text-slate-500">None sent.</p>`)}
+        ${section('Messages', html`
+          ${conversationHtml(a)}
+          ${canMessage ? html`
+          <div class="mt-4 border-t border-slate-200 pt-4">
+            <div class="mb-3 flex gap-1.5 text-sm" role="tablist">
+              <button type="button" data-msg-tab="reply" class="btn btn-sm btn-secondary">${icon('mail', 'size-4')} Write to the applicant</button>
+              <button type="button" data-msg-tab="note" class="btn btn-sm btn-secondary">Log a phone call</button>
+            </div>
+            <form data-msg-form="reply" class="hidden space-y-3" novalidate>${a.email ? html`
+              <p class="text-xs text-slate-500">Emailed to ${a.email} from the app, in the same conversation as the app’s other emails. It starts with “Dear ${a.applicantName},” and ends with your name.</p>
+              <textarea name="body" class="input" rows="5" maxlength="10000" required placeholder="Your message"></textarea>
+              <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
+              <div class="flex justify-end"><button class="btn btn-primary" type="submit">Send</button></div>` : html`<p class="text-sm text-slate-500">This application has no email address. Log a phone call instead.</p>`}
+            </form>
+            <form data-msg-form="note" class="hidden space-y-3" novalidate>
+              <p class="text-xs text-slate-500">For staff only; the applicant doesn’t see it.</p>
+              <select name="kind" class="input"><option value="phone">Phone call</option><option value="other">Other contact (in person, WhatsApp…)</option></select>
+              <textarea name="body" class="input" rows="4" maxlength="5000" required placeholder="What was discussed"></textarea>
+              <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
+              <div class="flex justify-end"><button class="btn btn-secondary" type="submit">Save note</button></div>
+            </form>
+          </div>` : ''}`)}
         ${section('History', html`<div data-history><p class="text-sm text-slate-500">Loading…</p></div>`)}
       </div>
     </div>`);
@@ -574,6 +625,23 @@ async function detailView(el, ctx, id) {
     try { await fn(); return true; } catch (e) { err.textContent = e.message; err.classList.remove('hidden'); return false; }
     finally { $$('button', form).forEach((b) => { b.disabled = false; }); }
   };
+
+  on(el, 'click', '[data-msg-tab]', (_e, b) => {
+    $$('[data-msg-form]', el).forEach((f) => f.classList.toggle('hidden', f.dataset.msgForm !== b.dataset.msgTab || !f.classList.contains('hidden')));
+    $(`[data-msg-form="${b.dataset.msgTab}"] textarea`, el)?.focus();
+  });
+  $('[data-msg-form="reply"]', el)?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    if (!f.body?.value.trim()) return;
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/messages`, { body: f.body.value }))) { toast('Message sent.'); reload(); }
+  });
+  $('[data-msg-form="note"]', el)?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    if (!f.body.value.trim()) return;
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/notes`, { kind: f.kind.value, body: f.body.value }))) { toast('Note saved.'); reload(); }
+  });
 
   $('#details-form', el)?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -886,12 +954,61 @@ async function inboxView(el, ctx) {
   });
 }
 
+async function repliesView(el, ctx) {
+  ctx.setTitle('Replies to file');
+  const { status: st, messages } = await api.get('/apps/enrollment/replies');
+  const reload = () => repliesView(el, ctx);
+  mount(el, html`
+    <a href="#/app/enrollment" class="mb-4 inline-flex items-center gap-1 text-sm text-slate-500 hover:text-slate-800">${icon('chevronLeft', 'size-4')} Applications</a>
+    ${pageHeader('Replies to file', 'Applicants reply to the feedback mailbox, and each reply is filed under its application automatically. The ones the app couldn’t match are listed here.', st.configured ? html`<button data-action="check" class="btn btn-secondary">${icon('refresh', 'size-4')} Check now</button>` : '')}
+    <section class="card mb-4 p-5 text-sm">
+      ${st.configured ? html`
+        <p><span class="text-slate-500">Mailbox:</span> <span class="font-medium">${st.mailbox}</span> · checked every ${Math.round(st.intervalSeconds / 60) || 1} min</p>
+        <p class="mt-1"><span class="text-slate-500">Last check:</span> ${st.lastRunAt ? fmtDateTime(st.lastRunAt) : 'not yet'}${st.last ? ` · ${st.last.filed} filed, ${st.last.unassigned} to file by hand` : ''}</p>
+        ${st.lastError ? html`<p class="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700">${st.lastError}</p>` : ''}`
+      : html`<p class="text-slate-600">The feedback mailbox is not set up yet, so applicants’ replies aren’t read by the app. An administrator adds <code>ENROLLMENT_REPLIES_IMAP_USER</code> and <code>ENROLLMENT_REPLIES_IMAP_PASS</code> to the <code>.env</code> file and restarts the app.</p>`}
+    </section>
+    <h2 class="mb-2 text-base font-semibold text-slate-900">To file <span class="text-slate-400">${messages.length}</span></h2>
+    ${messages.length ? html`<ul class="space-y-3">${messages.map((m) => html`
+      <li class="card p-4" data-reply="${m.id}">
+        <p class="font-medium text-slate-900">${m.subject || '(no subject)'}</p>
+        <p class="text-xs text-slate-500">${m.from || 'Unknown sender'} · ${fmtDateTime(m.at)}</p>
+        <p class="mt-2 max-h-48 overflow-auto whitespace-pre-line text-sm text-slate-700">${m.body || '(empty)'}</p>
+        ${m.attachments.length ? html`<div class="mt-1 space-y-0.5 text-xs">${m.attachments.map((f) => html`<div>${icon('paperclip', 'size-3 inline -mt-0.5 text-slate-400')} ${fileLink(f)}</div>`)}</div>` : ''}
+        ${m.fullText ? html`<details class="mt-1 text-xs text-slate-600"><summary class="cursor-pointer">Show the whole email</summary><p class="mt-1 whitespace-pre-line">${m.fullText}</p></details>` : ''}
+        <form data-assign class="mt-3 flex flex-col gap-2 border-t border-slate-100 pt-3 sm:flex-row sm:items-end" novalidate>
+          <label class="block flex-1"><span class="label">File under application</span><input name="application" class="input" placeholder="ENR-2026-0001 or 2026-0001" required></label>
+          <div class="flex gap-2"><button type="submit" class="btn btn-primary">File it</button><button type="button" data-dismiss-reply class="btn btn-secondary">Dismiss</button></div>
+        </form>
+        <div data-error class="mt-2 hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
+      </li>`)}</ul>` : emptyState('Nothing to file', 'Every reply so far was filed under its application.')}`);
+
+  if (st.configured) on(el, 'click', '[data-action=check]', async (_e, b) => {
+    b.disabled = true;
+    try { const r = await api.post('/apps/enrollment/replies/check'); toast(r.result.ok ? `Checked: ${r.result.filed} filed, ${r.result.unassigned} to file by hand.` : r.result.error, r.result.ok ? 'success' : 'error'); reload(); }
+    catch (err) { toast(err.message, 'error'); b.disabled = false; }
+  });
+  const fail = (li, err) => { const e = $('[data-error]', li); e.textContent = err.message; e.classList.remove('hidden'); };
+  $$('[data-reply]', el).forEach((li) => {
+    $('[data-assign]', li).addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try { const r = await api.post(`/apps/enrollment/replies/${li.dataset.reply}/assign`, { application: e.target.application.value }); toast('Filed.'); ctx.navigate(`/app/enrollment/${r.application.id}`); }
+      catch (err) { fail(li, err); }
+    });
+    $('[data-dismiss-reply]', li).addEventListener('click', async () => {
+      if (!(await confirmDialog({ title: 'Dismiss this reply?', message: 'Use this for mail that isn’t from an applicant, such as spam or an automatic reply. It stays in the mailbox’s Processed folder.', confirmLabel: 'Dismiss' }))) return;
+      try { await api.post(`/apps/enrollment/replies/${li.dataset.reply}/dismiss`, {}); toast('Dismissed.'); reload(); } catch (err) { fail(li, err); }
+    });
+  });
+}
+
 export default {
   icon: 'enrollment',
   async render(el, ctx) {
     const [first] = ctx.path;
     if (first === 'settings') return settingsView(el, ctx);
     if (first === 'inbox') return inboxView(el, ctx);
+    if (first === 'replies') return repliesView(el, ctx);
     if (first && /^\d+$/.test(first)) return detailView(el, ctx, Number(first));
     return listView(el, ctx);
   },

@@ -42,6 +42,7 @@ import { randomToken, sha256 } from '../security.js';
 import crypto from 'node:crypto';
 import { cookies } from '../middleware.js';
 import * as intake from './enrollment-mail.js';
+import * as replies from './enrollment-replies.js';
 import * as quality from './enrollment-docquality.js';
 import { applicationPdf } from './enrollment-print.js';
 
@@ -272,6 +273,7 @@ const shape = (a, { full = false } = {}) => ({
   visaStatus: a.visa_status, arrivalDate: a.arrival_date,
   returnedReason: a.status === 'awaiting_processing' && a.returned_at ? a.return_reason : null,
   source: a.source || 'manual',
+  unreadMessages: db.prepare("SELECT COUNT(*) AS n FROM enrollment_messages WHERE application_id = ? AND direction = 'in' AND read_at IS NULL").get(a.id).n,
   ...(full && {
     verification: a.verified_at ? {
       by: person(a.verified_by, a.verified_by_name), at: a.verified_at,
@@ -301,8 +303,10 @@ const shape = (a, { full = false } = {}) => ({
       nextFollowUpAt: a.followups_stopped_at ? null : new Date(Date.parse(a.last_followup_at || a.letter_at) + (Number(getSettings().visaFollowUpDays) || 14) * 864e5).toISOString(),
     } : null,
     letter: a.letter_at ? { by: person(a.letter_by, a.letter_by_name), at: a.letter_at, reference: a.letter_reference } : null,
-    emails: db.prepare('SELECT id, kind, to_addr, subject, body, status, error, attachments, created_at FROM enrollment_emails WHERE application_id = ? ORDER BY id DESC').all(a.id)
-      .map((e) => ({ id: e.id, kind: e.kind, to: e.to_addr, subject: e.subject, body: e.body, status: e.status, error: e.error, attachments: e.attachments ? JSON.parse(e.attachments) : [], at: e.created_at })),
+    emails: db.prepare('SELECT e.id, e.kind, e.to_addr, e.subject, e.body, e.status, e.error, e.attachments, e.created_at, e.sent_by, u.name AS sent_by_name FROM enrollment_emails e LEFT JOIN users u ON u.id = e.sent_by WHERE e.application_id = ? ORDER BY e.id DESC').all(a.id)
+      .map((e) => ({ id: e.id, kind: e.kind, to: e.to_addr, subject: e.subject, body: e.body, status: e.status, error: e.error, attachments: e.attachments ? JSON.parse(e.attachments) : [], at: e.created_at, by: person(e.sent_by, e.sent_by_name) })),
+    // The applicant's replies and staff notes (phone calls); with the emails above, the whole conversation
+    messages: db.prepare('SELECT m.*, u.name AS created_by_name FROM enrollment_messages m LEFT JOIN users u ON u.id = m.created_by WHERE m.application_id = ? ORDER BY COALESCE(m.received_at, m.created_at)').all(a.id).map(messageShape),
     letterFile: fileInfo(db.prepare("SELECT * FROM enrollment_files WHERE kind = 'letter' AND application_id = ? AND active = 1 ORDER BY id DESC LIMIT 1").get(a.id)),
   }),
 });
@@ -333,7 +337,7 @@ function saveUpload(req, kind, applicationId = null) {
 /** Saves a file that came with an application email (kind 'application'). */
 function saveBuffer(kind, applicationId, name, mime, content, userId = null) {
   const clean = String(name || 'attachment').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim().slice(0, 150) || 'attachment';
-  const dir = path.join(filesDir(), `applications/${applicationId}`);
+  const dir = path.join(filesDir(), applicationId ? `applications/${applicationId}` : 'messages');
   fs.mkdirSync(dir, { recursive: true });
   const stored = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${clean}`;
   fs.writeFileSync(path.join(dir, stored), content);
@@ -598,24 +602,94 @@ async function emailApplicant(a, kind, { reason = '', failedChecks = [], attachm
     replyTo: s.replyTo || '',
     replyLine: s.replyTo ? `If you have any questions, reply to this email or write to ${s.replyTo}.` : '',
   };
-  const subject = fill(tpl.subject, vars).trim();
-  const body = fill(tpl.body, vars).replace(/\n{3,}/g, '\n\n').trim();
+  return deliver(a, kind, fill(tpl.subject, vars).trim(), fill(tpl.body, vars).replace(/\n{3,}/g, '\n\n').trim(), { attachments });
+}
+
+/** The subject every email about an application shares (one conversation in the applicant's mailbox). */
+const threadSubject = (a) => fill(getSettings().emails.correction_request.subject || DEFAULT_SETTINGS.emails.correction_request.subject,
+  { institution: getSettings().institutionName || config.appName, reference: a.reference, applicationNumber: a.application_number || '' }).trim();
+
+/**
+ * Sends one email to the applicant and records it. One conversation per application and address: each email answers
+ * the latest one in it, theirs included (a reply they sent to the feedback mailbox).
+ */
+async function deliver(a, kind, subject, body, { attachments = [], sentBy = null } = {}) {
+  const s = getSettings();
   const files = attachments.length ? JSON.stringify(attachments.map((f) => f.filename)) : null;
-  // One conversation per application and address: each email answers the one before it
-  const thread = db.prepare("SELECT message_id FROM enrollment_emails WHERE application_id = ? AND to_addr = ? AND message_id IS NOT NULL ORDER BY id").all(a.id, a.email ?? '').map((r) => r.message_id);
+  const thread = db.prepare(`SELECT message_id FROM (
+      SELECT message_id, created_at FROM enrollment_emails WHERE application_id = ? AND to_addr = ? AND message_id IS NOT NULL
+      UNION ALL SELECT message_id, created_at FROM enrollment_messages WHERE application_id = ? AND direction = 'in' AND message_id IS NOT NULL
+    ) ORDER BY created_at`).all(a.id, a.email ?? '', a.id).map((r) => r.message_id);
   const messageId = `<enrollment-${a.id}-${randomToken().slice(0, 16)}@${mailDomain()}>`;
-  const ins = (status, error = null) => db.prepare(`INSERT INTO enrollment_emails (application_id, kind, to_addr, subject, body, status, error, attachments, created_at, message_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(a.id, kind, a.email, subject, body, status, error, files, now(), status === 'no_address' ? null : messageId);
+  const ins = (status, error = null) => db.prepare(`INSERT INTO enrollment_emails (application_id, kind, to_addr, subject, body, status, error, attachments, created_at, message_id, sent_by)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(a.id, kind, a.email, subject, body, status, error, files, now(), status === 'no_address' ? null : messageId, sentBy);
   if (!a.email) return ins('no_address', 'The application has no email address.');
   try {
     const r = await sendMail({ to: a.email, subject, text: body, attachments, replyTo: s.replyTo || null, messageId,
       ...(thread.length && { inReplyTo: thread[thread.length - 1], references: [...new Set([thread[0], ...thread.slice(-9)])] }) });
-    ins(r.delivered ? 'sent' : 'saved', r.delivered ? null : 'Email is not set up (SMTP); saved to data/outbox instead.');
+    return ins(r.delivered ? 'sent' : 'saved', r.delivered ? null : 'Email is not set up (SMTP); saved to data/outbox instead.');
   } catch (err) {
     console.error('[enrollment mail]', err.message);
-    ins('failed', String(err.message || err).slice(0, 500));
+    return ins('failed', String(err.message || err).slice(0, 500));
   }
 }
+
+/* ---------- applicants' replies (the feedback mailbox) ---------- */
+
+/** The application a reply belongs to: the email it answers, then the reference in its subject, then the sender. */
+function matchReply(m) {
+  for (const id of [m.inReplyTo, ...[...m.references].reverse()].filter(Boolean)) {
+    const hit = db.prepare('SELECT application_id AS id FROM enrollment_emails WHERE message_id = ?').get(id)
+      || db.prepare('SELECT application_id AS id FROM enrollment_messages WHERE message_id = ? AND application_id IS NOT NULL').get(id);
+    if (hit?.id && get(hit.id)) return { id: hit.id, by: 'reply' };
+  }
+  const ref = /\bENR-\d{4}-\d{3,}\b/i.exec(m.subject || '')?.[0];
+  const byRef = ref && db.prepare('SELECT id FROM enrollment_applications WHERE UPPER(reference) = ?').get(ref.toUpperCase());
+  if (byRef) return { id: byRef.id, by: 'reference' };
+  if (m.fromEmail) {
+    const same = db.prepare('SELECT id FROM enrollment_applications WHERE LOWER(email) = ?').all(m.fromEmail);
+    if (same.length === 1) return { id: same[0].id, by: 'sender' };
+  }
+  return null;
+}
+
+const tellAboutReply = (a, m) => {
+  for (const uid of new Set([...usersWithPermission('enrollment.validate'), ...(a.status === 'pack_sent' ? usersWithPermission('enrollment.visa') : [])])) {
+    notify(uid, { type: 'enrollment_message', title: `${a.applicant_name} replied: ${m.subject || '(no subject)'}`, body: String(m.body || '').slice(0, 200), link: `#/app/enrollment/${a.id}` });
+  }
+};
+
+replies.setReplyHandler((m) => {
+  if (m.messageId && db.prepare('SELECT 1 FROM enrollment_messages WHERE message_id = ?').get(m.messageId)) return 'duplicate';
+  const match = matchReply(m);
+  return tx(() => {
+    const id = Number(db.prepare(`INSERT INTO enrollment_messages (application_id, direction, status, mailbox, uid_validity, uid, message_id, in_reply_to, refs,
+        from_addr, from_email, subject, body, full_text, matched_by, received_at, created_at) VALUES (?, 'in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(match?.id ?? null, match ? 'filed' : 'unassigned', m.mailbox, m.uidValidity, m.uid, m.messageId, m.inReplyTo, m.references.join(' ') || null,
+        m.from, m.fromEmail, m.subject, m.body, m.fullText, match?.by ?? null, m.receivedAt, now()).lastInsertRowid);
+    const files = m.attachments.map((att) => saveBuffer('message', match?.id ?? null, att.filename, att.contentType, att.content).id);
+    if (files.length) db.prepare('UPDATE enrollment_messages SET attachments = ? WHERE id = ?').run(JSON.stringify(files), id);
+    if (match) {
+      const a = get(match.id);
+      audit(null, 'enrollment.message_in', { actor: { id: null, name: a.applicant_name, email: m.fromEmail || 'applicant' }, targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { subject: m.subject } });
+      tellAboutReply(a, m);
+    } else {
+      for (const uid of usersWithPermission('enrollment.validate')) {
+        notify(uid, { type: 'enrollment_message', title: `A reply needs to be filed: ${m.subject || '(no subject)'}`, body: `From ${m.from || 'unknown'}`, link: '#/app/enrollment/replies' });
+      }
+    }
+    return match ? 'filed' : 'unassigned';
+  });
+});
+
+const messageFiles = (ids) => (ids ? JSON.parse(ids) : []).map((id) => fileInfo(db.prepare('SELECT * FROM enrollment_files WHERE id = ?').get(id))).filter(Boolean);
+const messageShape = (m) => ({
+  id: m.id, direction: m.direction, kind: m.kind, status: m.status, from: m.from_addr, fromEmail: m.from_email, subject: m.subject, body: m.body,
+  fullText: m.full_text && m.full_text.trim() !== (m.body || '').trim() ? m.full_text : null, attachments: messageFiles(m.attachments),
+  at: m.received_at || m.created_at, by: person(m.created_by, m.created_by_name), unread: m.direction === 'in' && !m.read_at, matchedBy: m.matched_by,
+});
+const canMessage = (req) => req.can('enrollment.validate') || req.can('enrollment.visa');
+const requireMessaging = (req, _res, next) => (canMessage(req) ? next() : next(httpError(403, 'You can’t answer applicants’ messages.')));
 
 /* ---------- who to tell ---------- */
 
@@ -957,6 +1031,7 @@ export default {
     enrollment_received: 'New applications received by email, and emails that need attention',
     enrollment_documents: 'Blurry or unreadable ID and passport copies',
     enrollment_corrected: 'Applicants who correct their application',
+    enrollment_message: 'Replies from applicants',
   },
   schema: `
     CREATE TABLE IF NOT EXISTS enrollment_applications (
@@ -1046,6 +1121,29 @@ export default {
     const ecols = db.prepare('PRAGMA table_info(enrollment_emails)').all().map((c) => c.name);
     if (!ecols.includes('attachments')) db.exec('ALTER TABLE enrollment_emails ADD COLUMN attachments TEXT');
     if (!ecols.includes('message_id')) db.exec('ALTER TABLE enrollment_emails ADD COLUMN message_id TEXT'); // so the next email can answer it (one conversation)
+    if (!ecols.includes('sent_by')) db.exec('ALTER TABLE enrollment_emails ADD COLUMN sent_by INTEGER REFERENCES users(id) ON DELETE SET NULL'); // a staff member's own message
+    // The applicant's replies (read from the feedback mailbox) and staff notes such as phone calls
+    db.exec(`CREATE TABLE IF NOT EXISTS enrollment_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      application_id INTEGER REFERENCES enrollment_applications(id) ON DELETE CASCADE,
+      direction TEXT NOT NULL,             -- in (the applicant's email) | note (staff: a phone call or other contact)
+      kind TEXT,                           -- notes: phone | other
+      status TEXT NOT NULL DEFAULT 'filed', -- filed | unassigned (no application found yet) | dismissed
+      mailbox TEXT, uid_validity TEXT, uid INTEGER,
+      message_id TEXT, in_reply_to TEXT, refs TEXT,
+      from_addr TEXT, from_email TEXT, subject TEXT,
+      body TEXT,                           -- the new part of the email (without the quoted earlier emails)
+      full_text TEXT,
+      attachments TEXT,                    -- [enrollment_files id]
+      matched_by TEXT,                     -- reply | reference | sender | staff
+      read_at TEXT, read_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      received_at TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_enrollment_messages_app ON enrollment_messages(application_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_enrollment_messages_msgid ON enrollment_messages(message_id);
+    CREATE INDEX IF NOT EXISTS idx_enrollment_messages_status ON enrollment_messages(status);`);
     add('docs_checked_at', 'TEXT');
     // Corrections: the applicant's private link while awaiting correction, and the answers corrected last ([{field, reason, before, after}])
     for (const c of ['correction_token', 'correction_requested_at', 'correction_expires_at', 'correction_reminded_at', 'corrected_at', 'corrections']) add(c, 'TEXT');
@@ -1188,6 +1286,39 @@ export default {
       audit(req, 'enrollment.mail_dismissed', { targetType: 'enrollment_mail', targetId: m.id, targetLabel: m.from_addr || m.subject || 'Email', details: { subject: m.subject, from: m.from_addr, reason } });
       res.json({ ok: true });
     });
+    /* applicants' replies that couldn't be matched to an application (registered before /:id) */
+    const loadMessage = (req) => {
+      const m = db.prepare('SELECT m.*, u.name AS created_by_name FROM enrollment_messages m LEFT JOIN users u ON u.id = m.created_by WHERE m.id = ?').get(intParam(req.params.mid, 'message'));
+      if (!m) throw httpError(404, 'Message not found.');
+      return m;
+    };
+    r.get('/replies', requireMessaging, (_req, res) => {
+      const rows = db.prepare("SELECT m.*, NULL AS created_by_name FROM enrollment_messages m WHERE m.status = 'unassigned' ORDER BY m.received_at DESC").all();
+      res.json({ status: replies.repliesStatus(), messages: rows.map(messageShape) });
+    });
+    r.post('/replies/check', requireMessaging, async (_req, res) => {
+      if (!replies.repliesConfigured()) throw httpError(400, 'The feedback mailbox is not set up yet. Add ENROLLMENT_REPLIES_IMAP_USER and ENROLLMENT_REPLIES_IMAP_PASS to the .env file and restart.');
+      res.json({ result: await replies.checkReplies(), status: replies.repliesStatus() });
+    });
+    r.post('/replies/:mid/assign', requireMessaging, (req, res) => {
+      const m = loadMessage(req);
+      if (m.status !== 'unassigned') throw httpError(409, 'This message has already been filed.');
+      const ref = String(req.body?.application || '').trim();
+      const a = /^\d+$/.test(ref) ? get(Number(ref)) : db.prepare(`${SELECT} WHERE UPPER(a.reference) = ? OR a.application_number = ?`).get(ref.toUpperCase(), ref);
+      if (!a) throw httpError(400, 'No application has that reference or number.');
+      db.prepare("UPDATE enrollment_messages SET application_id = ?, status = 'filed', matched_by = 'staff' WHERE id = ?").run(a.id, m.id);
+      const files = JSON.parse(m.attachments || '[]');
+      if (files.length) db.prepare(`UPDATE enrollment_files SET application_id = ? WHERE id IN (${files.map(() => '?').join(',')})`).run(a.id, ...files);
+      audit(req, 'enrollment.message_filed', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { subject: m.subject, from: m.from_addr } });
+      res.json({ application: { id: a.id } });
+    });
+    r.post('/replies/:mid/dismiss', requireMessaging, (req, res) => {
+      const m = loadMessage(req);
+      if (m.status !== 'unassigned') throw httpError(409, 'This message has already been filed.');
+      db.prepare("UPDATE enrollment_messages SET status = 'dismissed', read_at = ?, read_by = ? WHERE id = ?").run(now(), req.user.id, m.id);
+      audit(req, 'enrollment.message_dismissed', { targetType: 'enrollment_message', targetId: m.id, targetLabel: m.from_addr || m.subject || 'Message', details: { subject: m.subject } });
+      res.json({ ok: true });
+    });
     const load = (req) => {
       const a = get(intParam(req.params.id));
       if (!a) throw httpError(404, 'Application not found.');
@@ -1207,7 +1338,8 @@ export default {
       const rows = db.prepare(`${SELECT} ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY ${order}`).all(...args);
       const s = getSettings();
       res.json({ applications: rows.map((a) => shape(a)), statuses: STATUSES, counts: counts(), reminderAfterHours: s.reminderAfterHours,
-        mail: req.can('enrollment.create') ? { configured: intake.mailConfigured(), attention: intake.mailStatus().attention } : null });
+        mail: req.can('enrollment.create') ? { configured: intake.mailConfigured(), attention: intake.mailStatus().attention } : null,
+        replies: canMessage(req) ? { configured: replies.repliesConfigured(), unassigned: db.prepare("SELECT COUNT(*) AS n FROM enrollment_messages WHERE status = 'unassigned'").get().n } : null });
     });
 
     /* settings (registered before /:id) */
@@ -1312,7 +1444,10 @@ export default {
     /* applications */
     r.get('/:id', (req, res) => {
       const a = load(req);
-      res.json({ visaStatuses: VISA_STATUSES, application: shape(a, { full: true }), packDocuments: packDocuments().map(fileInfo), checks: activeChecks().map(checkShape), statuses: STATUSES, correctionDays: correctionDays() });
+      const body = shape(a, { full: true });
+      // Those who answer messages have now seen the applicant's replies (they show as new this once)
+      if (canMessage(req)) db.prepare("UPDATE enrollment_messages SET read_at = ?, read_by = ? WHERE application_id = ? AND direction = 'in' AND read_at IS NULL").run(now(), req.user.id, a.id);
+      res.json({ visaStatuses: VISA_STATUSES, application: body, canMessage: canMessage(req), packDocuments: packDocuments().map(fileInfo), checks: activeChecks().map(checkShape), statuses: STATUSES, correctionDays: correctionDays() });
     });
 
     /** One PDF of the application's details and all its attachments, to print. */
@@ -1538,6 +1673,29 @@ export default {
         }
       }
       res.json({ application: shape(get(a.id), { full: true }) });
+    });
+
+    /** A staff member writes to the applicant: emailed from the app, in the application's conversation. */
+    r.post('/:id/messages', requireMessaging, async (req, res) => {
+      const a = load(req);
+      if (!a.email) throw httpError(400, 'This application has no email address. Log a phone call instead.');
+      const text = str(req.body?.body, { field: 'Message', max: 10000, required: true });
+      const s = getSettings();
+      const institution = s.institutionName || config.appName;
+      const replyLine = s.replyTo ? `If you have any questions, reply to this email or write to ${s.replyTo}.` : '';
+      const body = `Dear ${a.applicant_name},\n\n${text}\n\n${replyLine}\n\nKind regards,\n${req.user.name}\n${institution}`.replace(/\n{3,}/g, '\n\n');
+      await deliver(a, 'message', threadSubject(a), body, { sentBy: req.user.id });
+      audit(req, 'enrollment.message_out', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { text: text.slice(0, 500) } });
+      res.status(201).json({ application: shape(get(a.id), { full: true }) });
+    });
+    /** A note of contact outside email, e.g. a phone call. */
+    r.post('/:id/notes', requireMessaging, (req, res) => {
+      const a = load(req);
+      const text = str(req.body?.body, { field: 'Note', max: 5000, required: true });
+      const kind = req.body?.kind === 'other' ? 'other' : 'phone';
+      db.prepare("INSERT INTO enrollment_messages (application_id, direction, kind, status, body, created_by, created_at) VALUES (?, 'note', ?, 'filed', ?, ?, ?)").run(a.id, kind, text, req.user.id, now());
+      audit(req, 'enrollment.contact_note', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { kind, note: text.slice(0, 500) } });
+      res.status(201).json({ application: shape(get(a.id), { full: true }) });
     });
 
     r.delete('/:id', requirePerm('enrollment.delete'), (req, res) => {
@@ -1800,6 +1958,15 @@ export default {
       ready: () => intake.mailConfigured() || 'Not set up: add the ENROLLMENT_IMAP_ settings to the .env file and restart.',
       run: () => intake.checkMailbox(),
       summarize: (s) => (s.ok === false ? s.error : s.fetched ? `${s.applications} new, ${s.attention} need attention, ${s.duplicates} already known` : 'No new mail'),
+    });
+    registerJob({
+      key: 'enrollment.replies',
+      name: 'Applicants’ replies mailbox check',
+      description: 'Reads applicants’ replies from the feedback mailbox and files them under their application (or lists them for staff to file).',
+      everyMinutes: Math.max(1, Math.round(replies.repliesConfig().intervalSeconds / 60)),
+      ready: () => replies.repliesConfigured() || 'Not set up: add ENROLLMENT_REPLIES_IMAP_USER and ENROLLMENT_REPLIES_IMAP_PASS to the .env file and restart.',
+      run: () => replies.checkReplies(),
+      summarize: (s) => (s.ok === false ? s.error : s.fetched ? `${s.filed} filed, ${s.unassigned} to file by hand` : 'No new replies'),
     });
     registerJob({
       key: 'enrollment.reminders',
