@@ -14,7 +14,7 @@ for (const input of document.querySelectorAll('[data-correction-upload]')) {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'The upload failed. Please try again.');
       status.className = 'hidden';
-      doneLine.textContent = `Received: ${data.name}. Thank you.`;
+      doneLine.textContent = `Received: ${data.name}. Jazakallah Khayran.`;
       doneLine.classList.remove('hidden');
       box.querySelector('[data-upload-label]').textContent = 'Upload a different file';
     } catch (err) {

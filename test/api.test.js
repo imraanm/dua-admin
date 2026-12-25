@@ -408,7 +408,7 @@ test('the applicant answers on the private page; a granted visa asks for the arr
   assert.match(page, /Where are you with your visa application/);
   assert.equal((await pub('/p/enrollment/visa/not-a-real-token-123456789')).status, 404);
   page = await (await pub(link, { answer: 'applied', note: 'Waiting on the embassy' })).text();
-  assert.match(page, /Thank you/);
+  assert.match(page, /Jazakallah Khayran/);
   assert.equal((await coord.get(`/apps/enrollment/${appId}`)).application.visa.note, 'Waiting on the embassy');
   const res = await pub(link, { answer: 'granted' });
   assert.equal(res.status, 303);

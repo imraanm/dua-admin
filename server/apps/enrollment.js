@@ -80,7 +80,7 @@ export const DEFAULT_SETTINGS = {
       subject: 'Please correct your application',
       body: `Dear {{applicantName}},
 
-Thank you for your application to {{institution}}.
+Jazakallah Khayran for your application to {{institution}}.
 
 Before we can process it, please correct the following:
 {{failedChecks}}
@@ -100,7 +100,7 @@ Kind regards,
       subject: 'We have received your corrections',
       body: `Dear {{applicantName}},
 
-Thank you, we have received the corrections to your application to {{institution}}. We will check your application again and let you know.
+Jazakallah Khayran, we have received the corrections to your application to {{institution}}. We will check your application again and let you know.
 
 If you didn't make these corrections, please let us know straight away.
 
@@ -130,7 +130,7 @@ Kind regards,
       subject: 'Your application could not be processed',
       body: `Dear {{applicantName}},
 
-Thank you for your application to {{institution}}.
+Jazakallah Khayran for your application to {{institution}}.
 
 Unfortunately we could not process it, because the following details were missing or incorrect:
 {{failedChecks}}
@@ -190,7 +190,7 @@ Kind regards,
       subject: 'Your application {{applicationNumber}}',
       body: `Dear {{applicantName}},
 
-Thank you for your application to {{institution}} (application number {{applicationNumber}}).
+Jazakallah Khayran for your application to {{institution}} (application number {{applicationNumber}}).
 
 We regret to inform you that your application has been declined.
 {{reason}}
@@ -1604,15 +1604,15 @@ export default {
       if (!(await gate(req, res, a, 'visa'))) return;
       if (a.applicant_stopped_at) return res.send(done('You won’t receive these reminders any more', `If you change your mind, ${contactLower()}.`));
       const doc = latestFile('visa', a.id);
-      if (a.visa_status === 'refused') return res.send(done('Thank you for letting us know', 'We’re sorry to hear your visa was refused.'));
+      if (a.visa_status === 'refused') return res.send(done('Jazakallah Khayran for letting us know', 'We’re sorry to hear your visa was refused.'));
       if (a.visa_status === 'granted') {
-        if (a.arrival_date && doc) return res.send(done('Thank you, we have everything we need', `We look forward to welcoming you on ${fmt(a.arrival_date)}.`));
+        if (a.arrival_date && doc) return res.send(done('Jazakallah Khayran, we have everything we need', `We look forward to welcoming you on ${fmt(a.arrival_date)}.`));
         return res.send(page('Your arrival', `
           <h1 class="text-xl font-semibold text-slate-900">Congratulations on your visa!</h1>
           <p class="mt-2 text-sm text-slate-600">Application ${esc(a.application_number)}, ${esc(a.applicant_name)}. Please tell us when you expect to arrive and upload a copy of your visa.</p>
           <section class="mt-5 rounded-lg border border-slate-200 p-4">
             <h2 class="text-sm font-semibold text-slate-900">1. Copy of your visa</h2>
-            ${doc ? `<p class="mt-1 text-sm text-emerald-700">Received: ${esc(doc.name)}. Thank you.</p>` : ''}
+            ${doc ? `<p class="mt-1 text-sm text-emerald-700">Received: ${esc(doc.name)}. Jazakallah Khayran.</p>` : ''}
             <label class="btn btn-secondary mt-2 cursor-pointer">${doc ? 'Upload a different file' : 'Choose file to upload'}<input type="file" class="sr-only" data-visa-upload="/p/enrollment/visa/${esc(req.params.token)}/document" accept=".pdf,image/*"></label>
             <p class="mt-2 hidden text-sm" data-upload-status></p>
           </section>
@@ -1660,13 +1660,13 @@ export default {
         for (const id of usersWithPermission('enrollment.visa')) {
           notify(id, { type: 'enrollment_optout', title: `${a.applicant_name} (${a.application_number}) stopped the follow-up emails`, body: text, link: `#/app/enrollment/${a.id}` });
         }
-        return res.send(done('Done: you won’t receive these emails any more', `Thank you for letting us know. If you change your mind, ${contactLower()}.`));
+        return res.send(done('Done: you won’t receive these emails any more', `Jazakallah Khayran for letting us know. If you change your mind, ${contactLower()}.`));
       }
       if (!VISA_STATUSES.some((x) => x.key === answer) || (a.visa_status === 'granted' && answer !== 'granted')) return show(req, res);
       const arrival = answer === 'granted' && /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.arrivalDate || '')) ? req.body.arrivalDate : a.arrival_date;
       await applyVisaUpdate(a, { visa: answer, note: note ?? a.visa_note, arrivalDate: answer === 'granted' ? arrival : null }, { applicant: true });
       if (answer === 'granted') return res.redirect(303, req.originalUrl.replace('/stop/', '/visa/'));
-      res.send(done('Thank you for letting us know', answer === 'refused' ? 'We’re sorry to hear your visa was refused.' : 'We will check in with you again in a few weeks.'));
+      res.send(done('Jazakallah Khayran for letting us know', answer === 'refused' ? 'We’re sorry to hear your visa was refused.' : 'We will check in with you again in a few weeks.'));
     };
     r.post('/visa/:token', (req, res, next) => save(req, res).catch(next));
     r.post('/stop/:token', (req, res, next) => save(req, res).catch(next));
@@ -1706,7 +1706,7 @@ export default {
           const got = uploads.filter((f) => f.form_field === field).pop();
           return `<section class="rounded-lg border border-slate-200 p-4">${head}
             <p class="mt-1 text-xs text-slate-500">You sent: ${esc(plainAnswer(before))}</p>
-            <p class="mt-2 text-sm text-emerald-700 ${got ? '' : 'hidden'}" data-upload-done>${got ? `Received: ${esc(got.name)}. Thank you.` : ''}</p>
+            <p class="mt-2 text-sm text-emerald-700 ${got ? '' : 'hidden'}" data-upload-done>${got ? `Received: ${esc(got.name)}. Jazakallah Khayran.` : ''}</p>
             <label class="btn btn-secondary mt-2 cursor-pointer"><span data-upload-label>${got ? 'Upload a different file' : 'Choose a new file to upload'}</span><input type="file" class="sr-only" data-correction-upload="/p/enrollment/correct/${esc(req.params.token)}/file/${i}" accept=".pdf,image/*"></label>
             <p class="mt-2 hidden text-sm" data-upload-status></p></section>`;
         }
@@ -1753,7 +1753,7 @@ export default {
       if (missing.length) return showCorrection(req, res, { values, error: `Please answer: ${missing.join(', ')}.` });
       tx(() => applyCorrection(a, typed));
       res.setHeader('Cache-Control', 'no-store');
-      res.send(done('Thank you, we have received your corrections', 'We will check your application again and let you know.'));
+      res.send(done('Jazakallah Khayran, we have received your corrections', 'We will check your application again and let you know.'));
     });
     // A new file for a file answer (raw body, name in ?name=), from the page above
     r.post('/correct/:token/file/:i', express.raw({ type: () => true, limit: '15mb' }), (req, res) => {
