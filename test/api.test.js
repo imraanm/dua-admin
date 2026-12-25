@@ -363,6 +363,13 @@ test('visa follow-up emails go out every 14 days with the applicant’s private 
   assert.equal((await admin.post('/apps/enrollment/settings/run-reminders', { at: new Date(Date.now() + 30 * day).toISOString() })).visaFollowUps, 1);
   const mail = outboxFor('zainab@example.com').pop();
   assert.match(mail, /status of your visa application/);
+  // One conversation: the same subject, and each email answers the one before
+  const [pack, follow] = outboxFor('zainab@example.com').slice(-2);
+  const header = (m, h) => m.match(new RegExp(`^${h}: (.*)$`, 'm'))?.[1];
+  assert.equal(header(follow, 'Subject'), header(pack, 'Subject'));
+  assert.match(header(pack, 'Subject'), /^Your application to .+: ENR-/);
+  assert.equal(header(follow, 'In-Reply-To'), header(pack, 'Message-ID'));
+  assert.match(header(follow, 'References'), new RegExp(header(pack, 'Message-ID').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.ok(linkIn(mail));
   assert.equal((await appr.post(`/apps/enrollment/${appId}/visa`, { status: 'applied' })).status, 403);
   const a = (await coord.post(`/apps/enrollment/${appId}/visa`, { status: 'applied', note: 'Applied on 3 Jan.' })).application;
