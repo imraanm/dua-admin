@@ -45,6 +45,11 @@ function fieldCheck(a, kind, docType) {
   return html`${lines.map(([t, text]) => html`<p class="mt-1 text-xs ${TONE[t]}">${icon(t === 'ok' ? 'check' : 'alert', 'size-3.5 inline -mt-0.5')} ${text}</p>`)}`;
 }
 /** Which copy a form answer's number belongs to: "ID Number" → id, "Passport Number" → passport. */
+// What the coordinator checks on the name and the ID or passport number (shown under those answers while verifying)
+const VERIFY_GUIDE = {
+  name: 'The name and surname on the form match those on the uploaded ID or passport copy and the other documents.',
+  number: 'The ID number or passport number on the form matches the uploaded ID or passport copy.',
+};
 const numberDocType = (label) => (!/number|\bno\b/i.test(label) ? null : /passport/i.test(label) ? 'passport' : /\b(id|identity)\b/i.test(label) ? 'id' : null);
 const fileLink = (f) => html`<a href="/api/apps/enrollment/files/${f.id}" class="text-brand-700 hover:underline">${f.name}</a> <span class="text-xs text-slate-400">${Math.max(1, Math.round(f.size / 1024))} KB</span>`;
 
@@ -260,7 +265,7 @@ function unusual(label, value, a) {
  * One answer. While the application is being verified, each answer can be marked as not valid (with an optional
  * reason that goes into the email to the applicant), and an answer that looks wrong says why.
  */
-function answer(label, value, extra = '', wide = false, { a, canVerify = false, raw = value } = {}) {
+function answer(label, value, extra = '', wide = false, { a, canVerify = false, raw = value, guide = null } = {}) {
   const flag = a?.verification?.flags?.find((f) => f.field === label);
   const fixed = a?.corrections?.fields?.find((f) => f.field === label);
   const hint = a && a.status === 'awaiting_processing' ? unusual(label, raw, a) : null;
@@ -268,7 +273,7 @@ function answer(label, value, extra = '', wide = false, { a, canVerify = false, 
   <div class="py-3 ${flag ? 'rounded-md bg-rose-50 px-2 -mx-2' : fixed ? 'rounded-md bg-amber-50 px-2 -mx-2 ring-1 ring-amber-200' : ''}" data-flag-field="${canVerify ? label : ''}">
    <div class="flex items-start gap-4">
     <div class="min-w-0 flex-1">
-    <dt class="text-slate-500">${label}${fixed ? html` <span class="ml-1 text-xs font-medium text-amber-800">${icon('pencil', 'size-3 inline -mt-0.5')} Corrected by the applicant</span>` : ''}</dt><dd class="text-slate-900 break-words">${value}${extra}</dd>
+    <dt class="text-slate-500">${label}${fixed ? html` <span class="ml-1 text-xs font-medium text-amber-800">${icon('pencil', 'size-3 inline -mt-0.5')} Corrected by the applicant</span>` : ''}</dt>${guide && a?.status === 'awaiting_processing' ? html`<p class="mb-1 text-xs text-slate-500">${guide}</p>` : ''}<dd class="text-slate-900 break-words">${value}${extra}</dd>
     ${fixed ? html`<div class="mt-1 text-xs text-slate-600"><span class="text-slate-500">Before${fixed.reason ? ` (marked invalid: ${fixed.reason})` : ''}:</span> ${fixed.before == null || fixed.before === '' ? html`<span class="text-slate-400">none</span>` : html`<span class="line-through decoration-slate-400">${formValue(fixed.before, a)}</span>`}</div>` : ''}
     ${hint ? html`<p class="mt-1 text-xs text-amber-700">${icon('alert', 'size-3.5 inline -mt-0.5')} Looks unusual: ${hint}</p>` : ''}
     ${flag ? html`<p class="mt-1 text-xs text-rose-700">${icon('x', 'size-3.5 inline -mt-0.5')} Marked as invalid${flag.reason ? `: ${flag.reason}` : ''}</p>` : ''}
@@ -319,12 +324,12 @@ function detailCards(a, canEdit, { checks = [], canVerify = false, ctx } = {}) {
     const copies = copiesOf(a, v);
     copies.forEach((d) => shown.add(d.id));
     const extra = html`${numberDocType(k) ? fieldCheck(a, 'number', numberDocType(k)) : ''}${copies.map((d) => copyQuality(d, ctx, { link: false }))}`;
-    groups[cardOf(k)].push(answer(k, formValue(v, a), extra, String(v).length > 60, { a, canVerify: canVerify && a.locked, raw: v }));
+    groups[cardOf(k)].push(answer(k, formValue(v, a), extra, String(v).length > 60, { a, canVerify: canVerify && a.locked, raw: v, guide: numberDocType(k) ? VERIFY_GUIDE.number : null }));
   }
   // The applicant's name, email and phone open the biographic details (as a form when they can still be edited)
   if (a.locked || !canEdit) {
     groups.bio.unshift(
-      answer('Applicant name', a.applicantName, fieldCheck(a, 'name'), true, { a, canVerify: canVerify && a.locked }),
+      answer('Applicant name', a.applicantName, fieldCheck(a, 'name'), true, { a, canVerify: canVerify && a.locked, guide: VERIFY_GUIDE.name }),
       answer('Email', a.email || '—', '', false, { a, canVerify: canVerify && a.locked }), answer('Phone', a.phone || '—', '', false, { a, canVerify: canVerify && a.locked }),
     ); // (the received date is shown under the applicant's name at the top)
   }

@@ -1183,6 +1183,13 @@ export default {
 
   upgrades: [
     {
+      // What these two checks ask now shows under the name and the ID or passport number themselves (Imraan, 25 Dec 2026)
+      id: 'enrollment-name-number-checks-on-fields',
+      run() {
+        db.prepare("UPDATE enrollment_checks SET active = 0 WHERE label IN ('Name and surname match the documents', 'ID or passport number matches')").run();
+      },
+    },
+    {
       // The name and number are now checked on the answers themselves (the copy's reading, and Mark as not valid)
       id: 'enrollment-retire-letter-academic-checks',
       run() {
