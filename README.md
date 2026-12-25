@@ -123,7 +123,7 @@ coordinator files them by reference or number, or dismisses them. New replies ar
    answers stay in the history) and the ID and passport copies are checked again. If the link expires first, or the
    coordinator chooses *Fail and ask to re-apply* (for an application that is clearly not genuine), the status
    becomes *Failed verification* and the applicant is emailed to re-apply. If nothing is marked, an
-   application number is generated: the year and a number that restarts each year, e.g. `2026-0001` and the Approvers are notified.
+   application number is generated (if it doesn't have one yet): the year and a number that restarts each year, e.g. `2026-0001`, and the Approvers are notified. An application sent back for corrections gets its number then too, and keeps it whatever happens next (so there can be gaps); only one failed with *Fail and ask to re-apply* as the first decision gets none. Every email to the applicant has the number in its subject (the ENR reference when there is none).
 3. **Approval.** The Approver approves (comment optional) or rejects (reason required; the applicant is emailed).
 4. **ATII letter.** Approved applications go to the ATII Letter Generator, who enters the ATII reference number and
    uploads the letter, then sends the application pack (the pack documents from Settings plus the letter, as email

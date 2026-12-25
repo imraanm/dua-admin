@@ -315,6 +315,8 @@ test('answers marked invalid: the applicant corrects them through a private link
   const r = await call('POST', `/apps/enrollment/${w.id}/verify`, { checks: all, flags: [{ field: 'Nationality', reason: 'Not a country' }, { field: 'Applicant name' }, { field: fileField, reason: 'Unreadable' }] });
   assert.equal(r.application.status, 'awaiting_correction');
   assert.equal(r.application.verification.passed, false);
+  assert.match(r.application.applicationNumber, /^\d{4}-\d{4}$/); // numbered when sent back for corrections
+  assert.equal(r.application.emails[0].subject.endsWith(r.application.applicationNumber), true);
   assert.ok(r.application.correction.expiresAt > new Date(Date.now() + 13 * 864e5).toISOString());
   const mailBody = r.application.emails.find((m) => m.kind === 'correction_request').body;
   assert.match(mailBody, /- Nationality: Not a country\n- Applicant name is invalid/);
@@ -416,7 +418,7 @@ test('applicants’ replies are filed under their application; staff answer, log
   assert.equal((await call('POST', `/apps/enrollment/${h.id}/messages`, { body: ' ' })).status, 400);
   await new Promise((res) => setTimeout(res, 100));
   const staffMail = lastMail('hamza@example.com');
-  assert.match(staffMail, /^Subject: Your application to .+: ENR-/m);
+  assert.match(staffMail, /^Subject: Your application to .+: \d{4}-\d{4}$/m);
   assert.equal(header(staffMail, 'In-Reply-To'), before);
   const staffId = header(staffMail, 'Message-ID');
 
@@ -481,4 +483,12 @@ test('applicants’ replies are filed under their application; staff answer, log
   assert.equal((await call('GET', `/apps/enrollment/${mu.id}`)).application.messages[0].matchedBy, 'staff');
   assert.equal((await call('POST', `/apps/enrollment/replies/${messages[0].id}/dismiss`, {})).status, 409);
   assert.equal((await call('GET', '/apps/enrollment/replies')).messages.length, 0);
+});
+
+test('failing an application and asking to re-apply gives it no number', async () => {
+  const { applications: [s1] } = await call('GET', '/apps/enrollment?q=someone@example.com');
+  const f = await call('POST', `/apps/enrollment/${s1.id}/verify`, { checks: {}, flags: [{ field: 'Phone' }], outcome: 'reapply' });
+  assert.equal(f.application.status, 'failed_validation');
+  assert.equal(f.application.applicationNumber, null);
+  assert.match(f.application.emails[0].subject, /: ENR-\d{4}-\d{4}$/);
 });

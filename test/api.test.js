@@ -367,7 +367,7 @@ test('visa follow-up emails go out every 14 days with the applicant’s private 
   const [pack, follow] = outboxFor('zainab@example.com').slice(-2);
   const header = (m, h) => m.match(new RegExp(`^${h}: (.*)$`, 'm'))?.[1];
   assert.equal(header(follow, 'Subject'), header(pack, 'Subject'));
-  assert.match(header(pack, 'Subject'), /^Your application to .+: ENR-/);
+  assert.match(header(pack, 'Subject'), /^Your application to .+: \d{4}-\d{4}$/);
   assert.equal(header(follow, 'In-Reply-To'), header(pack, 'Message-ID'));
   assert.match(header(follow, 'References'), new RegExp(header(pack, 'Message-ID').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.ok(linkIn(mail));

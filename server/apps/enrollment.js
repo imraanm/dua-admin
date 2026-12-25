@@ -80,12 +80,12 @@ export const DEFAULT_SETTINGS = {
   // (with the reply headers set by emailApplicant). What each one is about is in its opening line.
   emails: {
     correction_request: {
-      subject: 'Your application to {{institution}}: {{reference}}',
+      subject: 'Your application to {{institution}}: {{number}}',
       body: `Dear {{applicantName}},
 
 Please correct your application.
 
-Jazakallah Khayran for your application to {{institution}} (reference {{reference}}). Before we can process it, please correct the following:
+Jazakallah Khayran for your application to {{institution}} (application number {{number}}). Before we can process it, please correct the following:
 {{failedChecks}}
 {{reason}}
 
@@ -100,12 +100,12 @@ Kind regards,
 {{institution}}`,
     },
     correction_received: {
-      subject: 'Your application to {{institution}}: {{reference}}',
+      subject: 'Your application to {{institution}}: {{number}}',
       body: `Dear {{applicantName}},
 
 We have received your corrections.
 
-Jazakallah Khayran, we have received the corrections to your application to {{institution}} (reference {{reference}}). We will check your application again and let you know.
+Jazakallah Khayran, we have received the corrections to your application to {{institution}} (application number {{number}}). We will check your application again and let you know.
 
 If you didn't make these corrections, please let us know straight away.
 
@@ -115,12 +115,12 @@ Kind regards,
 {{institution}}`,
     },
     correction_reminder: {
-      subject: 'Your application to {{institution}}: {{reference}}',
+      subject: 'Your application to {{institution}}: {{number}}',
       body: `Dear {{applicantName}},
 
 Reminder: please correct your application.
 
-We are still waiting for the corrections to your application to {{institution}} (reference {{reference}}):
+We are still waiting for the corrections to your application to {{institution}} (application number {{number}}):
 {{failedChecks}}
 
 Please use this private link to correct them before {{correctBy}}:
@@ -134,12 +134,12 @@ Kind regards,
 {{institution}}`,
     },
     failed_validation: {
-      subject: 'Your application to {{institution}}: {{reference}}',
+      subject: 'Your application to {{institution}}: {{number}}',
       body: `Dear {{applicantName}},
 
 Your application could not be processed.
 
-Jazakallah Khayran for your application to {{institution}} (reference {{reference}}). Unfortunately we could not process it, because the following details were missing or incorrect:
+Jazakallah Khayran for your application to {{institution}} (reference {{number}}). Unfortunately we could not process it, because the following details were missing or incorrect:
 {{failedChecks}}
 {{reason}}
 
@@ -151,12 +151,12 @@ Kind regards,
 {{institution}}`,
     },
     pack: {
-      subject: 'Your application to {{institution}}: {{reference}}',
+      subject: 'Your application to {{institution}}: {{number}}',
       body: `Dear {{applicantName}},
 
 Your application has been approved, and your application pack is attached.
 
-We are pleased to let you know that your application to {{institution}} (reference {{reference}}, application number {{applicationNumber}}) has been approved.
+We are pleased to let you know that your application to {{institution}} (application number {{applicationNumber}}) has been approved.
 
 Please find your application pack attached, including your ATII letter (reference {{letterReference}}).
 
@@ -166,12 +166,12 @@ Kind regards,
 {{institution}}`,
     },
     visa_followup: {
-      subject: 'Your application to {{institution}}: {{reference}}',
+      subject: 'Your application to {{institution}}: {{number}}',
       body: `Dear {{applicantName}},
 
 Please tell us about your visa application.
 
-We sent you your application pack for {{institution}} on {{packSentOn}} (reference {{reference}}, application number {{applicationNumber}}).
+We sent you your application pack for {{institution}} on {{packSentOn}} (application number {{applicationNumber}}).
 
 Please let us know the status of your visa application (have you applied yet, and have you received a decision?) using this link, which works for a limited time:
 {{updateLink}}
@@ -184,12 +184,12 @@ Kind regards,
 {{institution}}`,
     },
     arrival: {
-      subject: 'Your application to {{institution}}: {{reference}}',
+      subject: 'Your application to {{institution}}: {{number}}',
       body: `Dear {{applicantName}},
 
 Congratulations on your visa: when will you arrive?
 
-Please use this link to tell us when you expect to arrive at {{institution}}, and to upload a copy of your visa (reference {{reference}}, application number {{applicationNumber}}):
+Please use this link to tell us when you expect to arrive at {{institution}}, and to upload a copy of your visa (application number {{applicationNumber}}):
 {{updateLink}}
 
 The link works for a limited time; we will send you a new one if needed.
@@ -200,12 +200,12 @@ Kind regards,
 {{institution}}`,
     },
     rejected: {
-      subject: 'Your application to {{institution}}: {{reference}}',
+      subject: 'Your application to {{institution}}: {{number}}',
       body: `Dear {{applicantName}},
 
 Your application has been declined.
 
-Jazakallah Khayran for your application to {{institution}} (reference {{reference}}, application number {{applicationNumber}}). We regret to inform you that your application has been declined.
+Jazakallah Khayran for your application to {{institution}} (application number {{applicationNumber}}). We regret to inform you that your application has been declined.
 {{reason}}
 
 {{replyLine}}
@@ -590,7 +590,7 @@ async function emailApplicant(a, kind, { reason = '', failedChecks = [], attachm
   const s = getSettings();
   const tpl = s.emails[kind];
   const vars = {
-    applicantName: a.applicant_name, reference: a.reference, applicationNumber: a.application_number || '', letterReference: a.letter_reference || '',
+    applicantName: a.applicant_name, reference: a.reference, applicationNumber: a.application_number || '', number: a.application_number || a.reference, letterReference: a.letter_reference || '',
     updateLink: a.followup_token ? `${config.appUrl}/p/enrollment/visa/${a.followup_token}` : '',
     correctionLink: a.correction_token ? `${config.appUrl}/p/enrollment/correct/${a.correction_token}` : '',
     correctBy: a.correction_expires_at ? new Date(a.correction_expires_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '',
@@ -606,8 +606,8 @@ async function emailApplicant(a, kind, { reason = '', failedChecks = [], attachm
 }
 
 /** The subject every email about an application shares (one conversation in the applicant's mailbox). */
-const threadSubject = (a) => fill(getSettings().emails.correction_request.subject || DEFAULT_SETTINGS.emails.correction_request.subject,
-  { institution: getSettings().institutionName || config.appName, reference: a.reference, applicationNumber: a.application_number || '' }).trim();
+const threadSubject = (a) => a.thread_subject || fill(getSettings().emails.correction_request.subject || DEFAULT_SETTINGS.emails.correction_request.subject,
+  { institution: getSettings().institutionName || config.appName, reference: a.reference, applicationNumber: a.application_number || '', number: a.application_number || a.reference }).trim();
 
 /**
  * Sends one email to the applicant and records it. One conversation per application and address: each email answers
@@ -615,6 +615,9 @@ const threadSubject = (a) => fill(getSettings().emails.correction_request.subjec
  */
 async function deliver(a, kind, subject, body, { attachments = [], sentBy = null } = {}) {
   const s = getSettings();
+  // The conversation keeps the subject of its first email (the number in it stays the same once the applicant has it)
+  if (a.thread_subject) subject = a.thread_subject;
+  else if (a.email) db.prepare('UPDATE enrollment_applications SET thread_subject = ? WHERE id = ?').run(subject, a.id);
   const files = attachments.length ? JSON.stringify(attachments.map((f) => f.filename)) : null;
   const thread = db.prepare(`SELECT message_id FROM (
       SELECT message_id, created_at FROM enrollment_emails WHERE application_id = ? AND to_addr = ? AND message_id IS NOT NULL
@@ -646,6 +649,9 @@ function matchReply(m) {
   const ref = /\bENR-\d{4}-\d{3,}\b/i.exec(m.subject || '')?.[0];
   const byRef = ref && db.prepare('SELECT id FROM enrollment_applications WHERE UPPER(reference) = ?').get(ref.toUpperCase());
   if (byRef) return { id: byRef.id, by: 'reference' };
+  const num = /\b(\d{4}-\d{4,})\b/.exec(m.subject || '')?.[1];
+  const byNum = num && db.prepare('SELECT id FROM enrollment_applications WHERE application_number = ?').get(num);
+  if (byNum) return { id: byNum.id, by: 'reference' };
   if (m.fromEmail) {
     const same = db.prepare('SELECT id FROM enrollment_applications WHERE LOWER(email) = ?').all(m.fromEmail);
     if (same.length === 1) return { id: same[0].id, by: 'sender' };
@@ -1121,6 +1127,12 @@ export default {
     const ecols = db.prepare('PRAGMA table_info(enrollment_emails)').all().map((c) => c.name);
     if (!ecols.includes('attachments')) db.exec('ALTER TABLE enrollment_emails ADD COLUMN attachments TEXT');
     if (!ecols.includes('message_id')) db.exec('ALTER TABLE enrollment_emails ADD COLUMN message_id TEXT'); // so the next email can answer it (one conversation)
+    if (!cols.includes('thread_subject')) {
+      db.exec('ALTER TABLE enrollment_applications ADD COLUMN thread_subject TEXT'); // the subject every email about the application keeps
+      // Conversations already started in the shared-subject style keep their subject
+      db.exec(`UPDATE enrollment_applications SET thread_subject = (SELECT e.subject FROM enrollment_emails e WHERE e.application_id = enrollment_applications.id
+        AND e.subject LIKE 'Your application to %' AND e.message_id IS NOT NULL ORDER BY e.id LIMIT 1)`);
+    }
     if (!ecols.includes('sent_by')) db.exec('ALTER TABLE enrollment_emails ADD COLUMN sent_by INTEGER REFERENCES users(id) ON DELETE SET NULL'); // a staff member's own message
     // The applicant's replies (read from the feedback mailbox) and staff notes such as phone calls
     db.exec(`CREATE TABLE IF NOT EXISTS enrollment_messages (
@@ -1541,7 +1553,8 @@ export default {
       const status = passed ? 'awaiting_approval' : correction ? 'awaiting_correction' : 'failed_validation';
       const ts = now();
       tx(() => {
-        const number = passed ? (a.application_number || nextApplicationNumber()) : a.application_number;
+        // The number is given at the coordinator's first decision: verified, or sent back for corrections (not when asked to re-apply)
+        const number = passed || correction ? (a.application_number || nextApplicationNumber()) : a.application_number;
         db.prepare(`UPDATE enrollment_applications SET status = ?, application_number = ?, verified_by = ?, verified_at = ?, verification_checks = ?, verification_note = ?, verification_flags = ?, corrections = NULL, updated_at = ? WHERE id = ?`)
           .run(status, number, req.user.id, ts, JSON.stringify(results), note, flags.length ? JSON.stringify(flags) : null, ts, a.id);
         if (correction) {
