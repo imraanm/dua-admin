@@ -500,6 +500,9 @@ test('when the Approver uses paper, the coordinator records each step and the de
   assert.ok(d.approvers.some((u) => u.name)); // offered as names to choose from
   assert.equal((await call('POST', `/apps/enrollment/${mu.id}/decision`, { decision: 'approve', onBehalf: true })).status, 409); // not back yet
   assert.equal((await call('POST', `/apps/enrollment/${mu.id}/paper/returned`, {})).status, 409); // not given yet
+  assert.equal((await call('POST', `/apps/enrollment/${mu.id}/paper/sent`, { approver: 'Moulana Yusuf' })).status, 409); // not printed yet
+  const printed = await call('POST', `/apps/enrollment/${mu.id}/paper/printed`, {});
+  assert.equal(printed.application.paper.printedBy.name, 'Fatima Hendricks');
   assert.equal((await call('POST', `/apps/enrollment/${mu.id}/paper/sent`, {})).status, 400); // approver needed
   const sent = await call('POST', `/apps/enrollment/${mu.id}/paper/sent`, { approver: 'Moulana Yusuf' });
   assert.equal(sent.application.paper.approver, 'Moulana Yusuf');
@@ -507,11 +510,17 @@ test('when the Approver uses paper, the coordinator records each step and the de
   assert.equal((await call('GET', '/apps/enrollment?q=Musa')).applications[0].paperWith.back, false);
   const back = await call('POST', `/apps/enrollment/${mu.id}/paper/returned`, {});
   assert.ok(back.application.paper.returnedAt);
+  // Unticking "Printed" unticks every step after it; ticked again, in order
+  const undone = await call('POST', `/apps/enrollment/${mu.id}/paper/printed`, { done: false });
+  assert.equal(undone.application.paper, null);
+  await call('POST', `/apps/enrollment/${mu.id}/paper/printed`, {});
+  await call('POST', `/apps/enrollment/${mu.id}/paper/sent`, { approver: 'Moulana Yusuf' });
+  await call('POST', `/apps/enrollment/${mu.id}/paper/returned`, {});
   assert.equal((await call('POST', `/apps/enrollment/${mu.id}/decision`, { decision: 'reject', onBehalf: true })).status, 400); // reason needed
   const ok = await call('POST', `/apps/enrollment/${mu.id}/decision`, { decision: 'approve', comment: 'Approved on paper', onBehalf: true });
   assert.equal(ok.application.status, 'awaiting_letter');
   assert.deepEqual([ok.application.decision.by.name, ok.application.decision.onBehalfOf], ['Fatima Hendricks', 'Moulana Yusuf']);
   const { entries } = await call('GET', `/apps/enrollment/${mu.id}/history`);
-  assert.ok(['enrollment.paper_sent', 'enrollment.paper_returned'].every((x) => entries.some((e) => e.action === x)));
+  assert.ok(['enrollment.paper_printed', 'enrollment.paper_sent', 'enrollment.paper_returned', 'enrollment.paper_printed_undone'].every((x) => entries.some((e) => e.action === x)));
   assert.equal(entries.find((e) => e.action === 'enrollment.approved').details.onBehalfOf, 'Moulana Yusuf');
 });

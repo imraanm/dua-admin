@@ -251,11 +251,12 @@ const activeChecks = () => db.prepare('SELECT * FROM enrollment_checks WHERE act
 
 /* ---------- shaping ---------- */
 
-const SELECT = `SELECT a.*, pu.name AS paper_sent_by_name, pr.name AS paper_returned_by_name, cu.name AS created_by_name, vu.name AS verified_by_name, du.name AS decided_by_name, ru.name AS returned_by_name, lu.name AS letter_by_name, au.name AS arrived_by_name
+const SELECT = `SELECT a.*, pp.name AS paper_printed_by_name, pu.name AS paper_sent_by_name, pr.name AS paper_returned_by_name, cu.name AS created_by_name, vu.name AS verified_by_name, du.name AS decided_by_name, ru.name AS returned_by_name, lu.name AS letter_by_name, au.name AS arrived_by_name
                 FROM enrollment_applications a
                 LEFT JOIN users cu ON cu.id = a.created_by
                 LEFT JOIN users vu ON vu.id = a.verified_by
                 LEFT JOIN users du ON du.id = a.decided_by
+                LEFT JOIN users pp ON pp.id = a.paper_printed_by
                 LEFT JOIN users pu ON pu.id = a.paper_sent_by
                 LEFT JOIN users pr ON pr.id = a.paper_returned_by
                 LEFT JOIN users ru ON ru.id = a.returned_by
@@ -289,7 +290,8 @@ const shape = (a, { full = false } = {}) => ({
       by: person(a.decided_by, a.decided_by_name), at: a.decided_at,
       decision: a.status === 'rejected' ? 'rejected' : 'approved', comment: a.decision_comment, onBehalfOf: a.decided_on_behalf_of || null,
     } : null,
-    paper: a.paper_sent_at ? {
+    paper: a.paper_printed_at || a.paper_sent_at ? {
+      printedAt: a.paper_printed_at, printedBy: person(a.paper_printed_by, a.paper_printed_by_name),
       approver: a.paper_approver, sentAt: a.paper_sent_at, sentBy: person(a.paper_sent_by, a.paper_sent_by_name),
       returnedAt: a.paper_returned_at, returnedBy: person(a.paper_returned_by, a.paper_returned_by_name),
     } : null,
@@ -1108,6 +1110,8 @@ export default {
     add('decision_comment', 'TEXT');
     // When the Approver doesn't use the app: the coordinator gives them the printed application, gets it back, and
     // records their decision on their behalf
+    add('paper_printed_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+    add('paper_printed_at', 'TEXT');
     add('paper_approver', 'TEXT');
     add('paper_sent_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
     add('paper_sent_at', 'TEXT');
@@ -1647,7 +1651,7 @@ export default {
         if (!reason) throw httpError(400, 'A reason is required when declining an application.');
         db.prepare(`UPDATE enrollment_applications SET status = 'awaiting_processing', returned_by = ?, returned_at = ?, return_reason = ?,
                     verified_by = NULL, verified_at = NULL, verification_checks = NULL, verification_note = NULL, verification_flags = NULL,
-                    decided_by = NULL, decided_at = NULL, decision_comment = NULL, decided_on_behalf_of = NULL, paper_approver = NULL, paper_sent_by = NULL, paper_sent_at = NULL,
+                    decided_by = NULL, decided_at = NULL, decision_comment = NULL, decided_on_behalf_of = NULL, paper_printed_by = NULL, paper_printed_at = NULL, paper_approver = NULL, paper_sent_by = NULL, paper_sent_at = NULL,
                     paper_returned_by = NULL, paper_returned_at = NULL, updated_at = ? WHERE id = ?`).run(req.user.id, ts, reason, ts, a.id);
         audit(req, 'enrollment.returned', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { reason, previous: { verifiedAt: a.verified_at, decidedAt: a.decided_at, approvalComment: a.decision_comment } } });
         for (const id of usersWithPermission('enrollment.validate')) {
@@ -1692,21 +1696,38 @@ export default {
     });
 
     /* The Approver on paper: the coordinator prints the application and gives it to them, then gets it back */
-    r.post('/:id/paper/sent', requirePerm('enrollment.validate'), (req, res) => {
+    // A checklist: printed → given to the Approver → received back. Unticking a step also unticks the ones after it.
+    const paperStep = (req) => {
       const a = load(req);
-      if (a.status !== 'awaiting_approval') throw httpError(409, 'Only applications awaiting approval can be given to the Approver.');
-      const approver = str(req.body?.approver, { field: 'Approver', max: 150, required: true });
-      const ts = now();
-      db.prepare('UPDATE enrollment_applications SET paper_approver = ?, paper_sent_by = ?, paper_sent_at = ?, paper_returned_by = NULL, paper_returned_at = NULL, updated_at = ? WHERE id = ?')
-        .run(approver, req.user.id, ts, ts, a.id);
-      audit(req, 'enrollment.paper_sent', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { approver } });
+      if (a.status !== 'awaiting_approval') throw httpError(409, 'Only applications awaiting approval go to the Approver on paper.');
+      return { a, done: req.body?.done !== false, ts: now() };
+    };
+    r.post('/:id/paper/printed', requirePerm('enrollment.validate'), (req, res) => {
+      const { a, done, ts } = paperStep(req);
+      if (done) db.prepare('UPDATE enrollment_applications SET paper_printed_by = ?, paper_printed_at = ?, updated_at = ? WHERE id = ?').run(req.user.id, ts, ts, a.id);
+      else db.prepare('UPDATE enrollment_applications SET paper_printed_by = NULL, paper_printed_at = NULL, paper_approver = NULL, paper_sent_by = NULL, paper_sent_at = NULL, paper_returned_by = NULL, paper_returned_at = NULL, updated_at = ? WHERE id = ?').run(ts, a.id);
+      audit(req, done ? 'enrollment.paper_printed' : 'enrollment.paper_printed_undone', { targetType: TARGET, targetId: a.id, targetLabel: label(a) });
+      res.json({ application: shape(get(a.id), { full: true }) });
+    });
+    r.post('/:id/paper/sent', requirePerm('enrollment.validate'), (req, res) => {
+      const { a, done, ts } = paperStep(req);
+      if (done) {
+        if (!a.paper_printed_at) throw httpError(409, 'Tick that the application was printed first.');
+        const approver = str(req.body?.approver, { field: 'Approver', max: 150, required: true });
+        db.prepare('UPDATE enrollment_applications SET paper_approver = ?, paper_sent_by = ?, paper_sent_at = ?, paper_returned_by = NULL, paper_returned_at = NULL, updated_at = ? WHERE id = ?')
+          .run(approver, req.user.id, ts, ts, a.id);
+        audit(req, 'enrollment.paper_sent', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { approver } });
+      } else {
+        db.prepare('UPDATE enrollment_applications SET paper_sent_by = NULL, paper_sent_at = NULL, paper_returned_by = NULL, paper_returned_at = NULL, updated_at = ? WHERE id = ?').run(ts, a.id);
+        audit(req, 'enrollment.paper_sent_undone', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { approver: a.paper_approver } });
+      }
       res.json({ application: shape(get(a.id), { full: true }) });
     });
     r.post('/:id/paper/returned', requirePerm('enrollment.validate'), (req, res) => {
       const a = load(req);
       if (a.status !== 'awaiting_approval') throw httpError(409, 'Only applications awaiting approval can be received back.');
-      if (!a.paper_sent_at) throw httpError(409, 'Record giving the printed application to the Approver first.');
-      const back = req.body?.received !== false;
+      if (!a.paper_sent_at) throw httpError(409, 'Tick that the application was given to the Approver first.');
+      const back = req.body?.done !== false && req.body?.received !== false;
       const ts = now();
       db.prepare('UPDATE enrollment_applications SET paper_returned_by = ?, paper_returned_at = ?, updated_at = ? WHERE id = ?').run(back ? req.user.id : null, back ? ts : null, ts, a.id);
       audit(req, back ? 'enrollment.paper_returned' : 'enrollment.paper_returned_undone', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { approver: a.paper_approver } });

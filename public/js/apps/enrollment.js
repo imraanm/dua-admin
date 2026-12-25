@@ -377,7 +377,10 @@ function historyHtml(entries) {
     'enrollment.document_unclear': 'found an unclear ID or passport copy',
     'enrollment.correction_requested': 'marked answers as invalid and emailed the applicant a link to correct them',
     'enrollment.corrected': 'corrected their application',
-    'enrollment.paper_sent': 'printed the application and gave it to the Approver',
+    'enrollment.paper_printed': 'printed the application for the Approver',
+    'enrollment.paper_printed_undone': 'unticked “Printed” (and the steps after it)',
+    'enrollment.paper_sent': 'delivered the printed application to the Approver',
+    'enrollment.paper_sent_undone': 'unticked “Delivered to the Approver”',
     'enrollment.paper_returned': 'received the printed application back from the Approver',
     'enrollment.paper_returned_undone': 'undid receiving the printed application back',
     'enrollment.message_in': 'replied by email',
@@ -483,39 +486,42 @@ async function detailView(el, ctx, id) {
   const paperBody = a.status === 'awaiting_approval' && ctx.can('enrollment.validate') ? html`
     <div class="mt-4 border-t border-slate-200 pt-4">
       <h3 class="text-sm font-semibold text-slate-900">If the Approver is using paper</h3>
-      <p class="mt-1 text-sm text-slate-600">Print the application, give it to the Approver, and record their decision here once you have it back. The Approver can still approve or reject it in the app at any time.</p>
+      <p class="mt-1 text-sm text-slate-600">Tick each step as you do it. Each step opens once the one before it is ticked. The Approver can still approve or reject it in the app at any time.</p>
       <ol class="mt-3 space-y-4 text-sm">
         <li>
-          <p class="font-medium text-slate-800">1. Print and give it to the Approver</p>
-          ${p ? html`<p class="mt-1 text-slate-600">${icon('check', 'size-4 inline -mt-0.5 text-emerald-600')} Given to <span class="font-medium">${p.approver}</span> by ${by({ by: p.sentBy, at: p.sentAt })}</p>` : ''}
-          <form id="paper-sent-form" class="mt-2 flex flex-col gap-2 sm:flex-row sm:items-end" novalidate>
-            <a href="/api/apps/enrollment/${a.id}/print.pdf" target="_blank" rel="noopener" class="btn btn-secondary">${icon('printer', 'size-4')} Print the application</a>
-            <label class="block flex-1"><span class="label">Approver</span>
-              <input name="approver" class="input" list="approver-names" maxlength="150" value="${p?.approver || (approvers.length === 1 ? approvers[0].name : '')}" placeholder="The Approver’s name">
-              <datalist id="approver-names">${approvers.map((u) => html`<option value="${u.name}"></option>`)}</datalist></label>
-            <button type="submit" class="btn btn-secondary">${p ? 'Given again' : 'Mark as given to the Approver'}</button>
-          </form>
-          <div data-error class="mt-2 hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700"></div>
+          <div class="flex flex-wrap items-center gap-3">
+            <a href="/api/apps/enrollment/${a.id}/print.pdf" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">${icon('printer', 'size-4')} Print the application</a>
+            <label class="flex items-center gap-2 font-medium text-slate-800"><input type="checkbox" data-paper-step="printed" class="size-4 rounded border-slate-300" ${p?.printedAt ? 'checked' : ''}> 1. Printed</label>
+          </div>
+          ${p?.printedAt ? html`<p class="mt-1 ml-6 text-xs text-slate-500">${by({ by: p.printedBy, at: p.printedAt })}</p>` : ''}
         </li>
-        ${p ? html`
-        <li>
-          <p class="font-medium text-slate-800">2. Receive it back</p>
-          <label class="mt-1 flex items-center gap-2"><input type="checkbox" data-paper-back class="size-4 rounded border-slate-300" ${p.returnedAt ? 'checked' : ''}> I received the application back from ${p.approver}</label>
-          ${p.returnedAt ? html`<p class="mt-1 text-slate-600">Received by ${by({ by: p.returnedBy, at: p.returnedAt })}</p>` : ''}
-        </li>` : ''}
-        ${p?.returnedAt ? html`
-        <li>
-          <p class="font-medium text-slate-800">3. Record ${p.approver}’s decision</p>
-          <form id="behalf-form" class="mt-2 space-y-3" novalidate>
+        <li class="${p?.printedAt ? '' : 'opacity-50'}">
+          <label class="flex items-center gap-2 font-medium text-slate-800"><input type="checkbox" data-paper-step="sent" class="size-4 rounded border-slate-300" ${p?.sentAt ? 'checked' : ''} ${p?.printedAt ? '' : 'disabled'}> 2. Delivered to the Approver</label>
+          <div class="mt-2 ml-6">
+            <label class="block"><span class="label">Approver delivered to</span>
+              <input name="approver" data-paper-approver class="input w-full" list="approver-names" maxlength="150" value="${p?.approver || (approvers.length === 1 ? approvers[0].name : '')}" placeholder="The Approver’s name" ${p?.printedAt && !p?.sentAt ? '' : 'disabled'}>
+              <datalist id="approver-names">${approvers.map((u) => html`<option value="${u.name}"></option>`)}</datalist></label>
+            ${p?.sentAt ? html`<p class="mt-1 text-xs text-slate-500">Delivered to <span class="font-medium text-slate-700">${p.approver}</span> by ${by({ by: p.sentBy, at: p.sentAt })}</p>` : ''}
+          </div>
+        </li>
+        <li class="${p?.sentAt ? '' : 'opacity-50'}">
+          <label class="flex items-center gap-2 font-medium text-slate-800"><input type="checkbox" data-paper-step="returned" class="size-4 rounded border-slate-300" ${p?.returnedAt ? 'checked' : ''} ${p?.sentAt ? '' : 'disabled'}> 3. Received back from ${p?.sentAt ? p.approver : 'the Approver'}</label>
+          ${p?.returnedAt ? html`<p class="mt-1 ml-6 text-xs text-slate-500">${by({ by: p.returnedBy, at: p.returnedAt })}</p>` : ''}
+        </li>
+        <li class="${p?.returnedAt ? '' : 'opacity-50'}">
+          <p class="font-medium text-slate-800">4. Record ${p?.returnedAt ? `${p.approver}’s` : 'the Approver’s'} decision</p>
+          ${p?.returnedAt ? html`
+          <form id="behalf-form" class="mt-2 ml-6 space-y-3" novalidate>
             <label class="block"><span class="label">Comment <span class="opt">(optional when approved; the reason is required when rejected and is included in the email to the applicant)</span></span><textarea name="comment" class="input" rows="3" maxlength="2000"></textarea></label>
             <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700"></div>
             <div class="flex flex-wrap justify-end gap-2">
               <button type="button" data-behalf="reject" class="btn btn-secondary text-rose-700">${icon('x', 'size-4')} Rejected by ${p.approver}</button>
               <button type="button" data-behalf="approve" class="btn btn-primary">${icon('check', 'size-4')} Approved by ${p.approver}</button>
             </div>
-          </form>
-        </li>` : ''}
+          </form>` : html`<p class="mt-1 ml-6 text-xs text-slate-500">Available once it is back from the Approver.</p>`}
+        </li>
       </ol>
+      <div data-paper-error class="mt-2 hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
     </div>` : '';
 
   const decisionBody = canDecide ? html`
@@ -760,17 +766,19 @@ async function detailView(el, ctx, id) {
     }
   });
 
-  $('#paper-sent-form', el)?.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const f = e.target;
-    const box = f.parentElement.querySelector('[data-error]');
-    box.classList.add('hidden');
-    try { await api.post(`/apps/enrollment/${id}/paper/sent`, { approver: f.approver.value }); toast('Recorded as given to the Approver.'); reload(); }
-    catch (err) { box.textContent = err.message; box.classList.remove('hidden'); }
-  });
-  $('[data-paper-back]', el)?.addEventListener('change', async (e) => {
-    try { await api.post(`/apps/enrollment/${id}/paper/returned`, { received: e.target.checked }); toast(e.target.checked ? 'Recorded as received back.' : 'Undone.'); reload(); }
-    catch (err) { toast(err.message, 'error'); e.target.checked = !e.target.checked; }
+  on(el, 'change', '[data-paper-step]', async (e, box) => {
+    const step = box.dataset.paperStep;
+    const done = box.checked;
+    const err = $('[data-paper-error]', el);
+    err.classList.add('hidden');
+    const approver = $('[data-paper-approver]', el)?.value.trim();
+    if (step === 'sent' && done && !approver) {
+      box.checked = false; err.textContent = 'Enter the name of the Approver it was delivered to.'; err.classList.remove('hidden'); $('[data-paper-approver]', el).focus(); return;
+    }
+    if (!done && step !== 'returned' && a.paper?.[step === 'printed' ? 'sentAt' : 'returnedAt']
+      && !(await confirmDialog({ title: 'Untick this step?', message: 'The steps after it are unticked too.', confirmLabel: 'Untick' }))) { box.checked = true; return; }
+    try { await api.post(`/apps/enrollment/${id}/paper/${step}`, { done, ...(step === 'sent' && { approver }) }); reload(); }
+    catch (ex) { box.checked = !done; err.textContent = ex.message; err.classList.remove('hidden'); }
   });
   on(el, 'click', '[data-behalf]', async (_e, b) => {
     const f = $('#behalf-form', el);
