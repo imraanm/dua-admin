@@ -933,6 +933,12 @@ async function settingsView(el, ctx) {
             <label class="block"><span class="label">Applicants’ replies go to</span><input name="replyTo" type="email" class="input" value="${s.replyTo}" maxlength="254" placeholder="application_feedback@dua.org.za"></label>
             <label class="block"><span class="label">Institution name in emails</span><input name="institutionName" class="input" value="${s.institutionName}" maxlength="150" placeholder="${ctx.me ? 'DUA Admin' : ''}"></label>
           </div>`)}
+        ${section('ATII Letter', html`
+          <p class="mb-3 text-sm text-slate-600">Filled in on every ATII Letter the app generates.</p>
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <label class="block"><span class="label">Next academic year starts</span><input name="academicYearStart" type="date" class="input" value="${s.academicYearStart || ''}"></label>
+            <label class="block"><span class="label">Signed by (name and title)</span><input name="atiiSignatory" class="input" value="${s.atiiSignatory || ''}" maxlength="200" placeholder="e.g. A. Name (Chairman)"></label>
+          </div>`)}
         ${section('ID and passport copies', html`
           <p class="mb-3 text-sm text-slate-600">ID and passport copies that come with an application are checked for blur, size and readable text. Unclear copies are flagged on the application and coordinators are notified in the app. Applicants are not emailed.</p>
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -963,7 +969,7 @@ async function settingsView(el, ctx) {
     const body = {
       reminderAfterHours: f.reminderAfterHours.value, reminderRepeatHours: f.reminderRepeatHours.value, visaFollowUpDays: f.visaFollowUpDays.value,
       correctionDays: f.correctionDays.value, correctionReminderDays: f.correctionReminderDays.value,
-      institutionName: f.institutionName.value, replyTo: f.replyTo.value,
+      institutionName: f.institutionName.value, replyTo: f.replyTo.value, academicYearStart: f.academicYearStart.value || null, atiiSignatory: f.atiiSignatory.value,
       documentQuality: { minShortSide: f['dq.minShortSide'].value, minSharpness: f['dq.minSharpness'].value, minReadableWords: f['dq.minReadableWords'].value },
       emails: Object.fromEntries(['correction_request', 'correction_reminder', 'correction_received', 'failed_validation', 'pack', 'visa_followup', 'arrival', 'rejected'].map((k) => [k, { subject: f[`${k}.subject`].value, body: f[`${k}.body`].value }])),
     };

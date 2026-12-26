@@ -77,6 +77,9 @@ export const DEFAULT_SETTINGS = {
   visaFollowUpDays: 14,
   // Answers marked invalid: how long the applicant's link to correct them works, and when they are reminded
   correctionDays: 14,
+  // The ATII Letter: when the next academic year starts, and who signs it (name and title; the ID number line too, if wanted)
+  academicYearStart: '',
+  atiiSignatory: '',
   correctionReminderDays: 7,
   // Every email to an applicant has the same subject, so they appear as one conversation in the applicant's mailbox
   // (with the reply headers set by emailApplicant). What each one is about is in its opening line.
@@ -1421,6 +1424,8 @@ export default {
         correctionDays: b.correctionDays !== undefined ? num(b.correctionDays, 'Days to correct', 1, 365) : cur.correctionDays,
         correctionReminderDays: b.correctionReminderDays !== undefined ? num(b.correctionReminderDays, 'Correction reminder (days)', 1, 365) : cur.correctionReminderDays,
         institutionName: b.institutionName !== undefined ? str(b.institutionName, { field: 'Institution name', max: 150 }) || '' : cur.institutionName,
+        academicYearStart: b.academicYearStart !== undefined ? date(b.academicYearStart, 'Next academic year starts') || '' : cur.academicYearStart,
+        atiiSignatory: b.atiiSignatory !== undefined ? str(b.atiiSignatory, { field: 'ATII Letter signed by', max: 200 }) || '' : cur.atiiSignatory,
         replyTo: b.replyTo !== undefined ? (() => {
           const e = (str(b.replyTo, { field: 'Replies go to', max: 254 }) || '').toLowerCase();
           if (e && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) throw httpError(400, 'Enter a valid email address for replies.');
@@ -1437,7 +1442,7 @@ export default {
         }])),
       };
       const changes = {};
-      for (const k of ['reminderAfterHours', 'reminderRepeatHours', 'visaFollowUpDays', 'correctionDays', 'correctionReminderDays', 'institutionName', 'replyTo']) if (cur[k] !== next[k]) changes[k] = { from: cur[k], to: next[k] };
+      for (const k of ['reminderAfterHours', 'reminderRepeatHours', 'visaFollowUpDays', 'correctionDays', 'correctionReminderDays', 'institutionName', 'replyTo', 'academicYearStart', 'atiiSignatory']) if (cur[k] !== next[k]) changes[k] = { from: cur[k], to: next[k] };
       for (const k of Object.keys(next.documentQuality)) if (cur.documentQuality[k] !== next.documentQuality[k]) changes[`documentQuality.${k}`] = { from: cur.documentQuality[k], to: next.documentQuality[k] };
       for (const k of Object.keys(next.emails)) if (JSON.stringify(cur.emails[k]) !== JSON.stringify(next.emails[k])) changes[`email:${k}`] = { from: '(previous text)', to: '(new text)' };
       saveSettings(next);
@@ -1647,6 +1652,7 @@ export default {
         institution: getSettings().institutionName || config.appName, date: new Date(), applicantName: a.applicant_name,
         applicationNumber: a.application_number, reference: a.reference, atiiReference: reference, studyYears: years,
         course: find(/^course/i), nationality: find(/^nationality/i), passportNumber: find(/passport\s*(number|no)/i), idNumber: find(/^id\s*(number|no)/i), approvedBy,
+        academicYearStart: getSettings().academicYearStart, signatory: getSettings().atiiSignatory,
       };
     };
     const yearsOf = (v, field = 'Duration of study (years)') => {
