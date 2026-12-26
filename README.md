@@ -26,7 +26,7 @@ Open http://localhost:3100 and sign in. (Port 3100, so DUA Admin can run next to
 | Administrator | `admin@institution.local` | `ChangeMe!2026` (you must change it at first sign-in) | Institution Administrator |
 | Demo | `coordinator@institution.local` | `Password123` | Application Coordinator |
 | Demo | `approver@institution.local` | `Password123` | Approver |
-| Demo | `letters@institution.local` | `Password123` | ATII Letter Generator |
+| Demo | `letters@institution.local` | `Password123` | ATII Coordinator |
 
 Can't sign in? Stop the app, run `npm run reset-accounts`, and start it again: it resets these four accounts to the
 passwords above and keeps all other data.
@@ -85,7 +85,7 @@ Rules that always hold:
 | Institution Administrator | All | All |
 | Application Coordinator | Enrollment Applications | Log, edit and verify applications; record visa status and arrival |
 | Approver | Enrollment Applications | Approve or reject verified applications |
-| ATII Letter Generator | Enrollment Applications | Enter the ATII reference, upload the letter, send the pack or send back; record visa status and arrival |
+| ATII Coordinator | Enrollment Applications | Approve after the Approver with the duration of study and ATII reference (generates the ATII Letter), or reject back; record visa status and arrival |
 
 No default role includes the **Notice Board** or **Staff Directory**: grant them per person
 (Administration → user → Section access), or create a role for them under Administration → Roles.
@@ -125,15 +125,20 @@ coordinator files them by reference or number, or dismisses them. New replies ar
    becomes *Failed verification* and the applicant is emailed to re-apply. If nothing is marked, an
    application number is generated (if it doesn't have one yet): the year and a number that restarts each year, e.g. `2026-0001`, and the Approvers are notified. An application sent back for corrections gets its number then too, and keeps it whatever happens next (so there can be gaps); only one failed with *Fail and ask to re-apply* as the first decision gets none. Every email to the applicant has the number in its subject (the ENR reference when there is none).
 3. **Approval.** The Approver approves (comment optional) or rejects (reason required; the applicant is emailed).
-4. **ATII letter.** Approved applications go to the ATII Letter Generator, who enters the ATII reference number and
-   uploads the letter, then sends the application pack (the pack documents from Settings plus the letter, as email
-   attachments). Or they decline with a reason, and the application goes back to the coordinators, keeping its number.
-5. **Visa follow-up.** Every 14 days (setting) the applicant gets an email with a private link
+4. **ATII Coordinator.** Approved applications go to the ATII Coordinator, who approves them with the duration of
+   study they think appropriate (it can differ from the one the Application Coordinator entered at verification, which
+   is required there) and the ATII reference number. The ATII Letter is then generated in the app
+   (`server/apps/enrollment-letter.js`, a placeholder template until the real one is in); they can preview it first.
+   Or they reject with a reason, and the application goes back to the coordinators, keeping its number; nothing is
+   emailed to the applicant.
+5. **Application pack.** The Application Coordinator sees the ATII Letter and sends the application pack (the pack
+   documents from Settings plus the letter, as email attachments).
+6. **Visa follow-up.** Every 14 days (setting) the applicant gets an email with a private link
    (`/p/enrollment/visa/<token>`, no sign-in, expires automatically). There they say whether they have applied, were
    granted or refused, or stop the emails. Once granted, the page asks for the arrival date and a copy of the visa.
    The emails stop when both are in, when the visa is refused, or when the applicant or staff stop them. Staff can
    record all of this themselves too.
-6. **Arrived.** Staff mark the student as arrived, with the date.
+7. **Arrived.** Staff mark the student as arrived, with the date.
 
 Coordinators are reminded about applications waiting in *Awaiting processing* longer than the set time (48 hours,
 then every 24). Every email to the applicant is logged on the application, and every step is in its **History**

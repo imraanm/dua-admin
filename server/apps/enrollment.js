@@ -11,14 +11,14 @@
  *                                                                         └─ "Fail and ask to re-apply" ──> failed_validation  (applicant emailed: re-apply)
  *   awaiting_approval ──(Approver)──┬─ approve (comment optional) ──> awaiting_letter
  *                                   └─ reject  (comment required) ──> rejected  (applicant emailed)
- *   awaiting_letter ──(ATII Letter Generator)──┬─ ATII reference + letter → application pack emailed ──> pack_sent
+ *   awaiting_letter ──(ATII Coordinator)──┬─ approve: duration of study + ATII reference; the ATII Letter is generated ──> awaiting_pack
+ *                                         └─ reject (reason required) ──> back to awaiting_processing (nothing emailed)
+ *   awaiting_pack ──(Application Coordinator sends the application pack: standard documents + ATII Letter)──> pack_sent
  *     pack_sent: every visaFollowUpDays (14) the applicant is emailed to ask about their visa application,
  *     until staff record that the visa was granted or refused, or stop the follow-ups. Each email has a link
  *     (/p/enrollment/visa/<token>, valid for a while after each email) where the applicant reports their visa status;
  *     once granted they give their arrival date and upload their visa; or they stop the emails.
  *   pack_sent ──(staff mark the student as arrived)──> arrived
- *                                              └─ decline (reason required) ──> back to awaiting_processing,
- *                                                 marked as returned, for the coordinator to verify again
  *
  * An application number is given when an application passes verification. Coordinators are reminded
  * about applications that wait in "Awaiting processing" too long. The checks, applicant emails,
@@ -43,6 +43,7 @@ import crypto from 'node:crypto';
 import { cookies } from '../middleware.js';
 import * as intake from './enrollment-mail.js';
 import * as replies from './enrollment-replies.js';
+import { atiiLetterPdf } from './enrollment-letter.js';
 import * as quality from './enrollment-docquality.js';
 import { applicationPdf } from './enrollment-print.js';
 
@@ -50,7 +51,8 @@ export const STATUSES = [
   { key: 'awaiting_processing', label: 'Awaiting processing' },
   { key: 'awaiting_correction', label: 'Awaiting correction' },
   { key: 'awaiting_approval', label: 'Awaiting approval' },
-  { key: 'awaiting_letter', label: 'With letter generator' },
+  { key: 'awaiting_letter', label: 'With ATII Coordinator' },
+  { key: 'awaiting_pack', label: 'Ready to send pack' },
   { key: 'pack_sent', label: 'Application pack sent' },
   { key: 'arrived', label: 'Arrived' },
   { key: 'rejected', label: 'Rejected' },
@@ -158,7 +160,7 @@ Your application has been approved, and your application pack is attached.
 
 We are pleased to let you know that your application to {{institution}} (application number {{applicationNumber}}) has been approved.
 
-Please find your application pack attached, including your ATII letter (reference {{letterReference}}).
+Please find your application pack attached, including your ATII letter (reference {{letterReference}}), for a course of study of {{studyYears}}.
 
 {{replyLine}}
 
@@ -251,12 +253,13 @@ const activeChecks = () => db.prepare('SELECT * FROM enrollment_checks WHERE act
 
 /* ---------- shaping ---------- */
 
-const SELECT = `SELECT a.*, pp.name AS paper_printed_by_name, pu.name AS paper_sent_by_name, pr.name AS paper_returned_by_name, cu.name AS created_by_name, vu.name AS verified_by_name, du.name AS decided_by_name, ru.name AS returned_by_name, lu.name AS letter_by_name, au.name AS arrived_by_name
+const SELECT = `SELECT a.*, tu.name AS atii_by_name, pp.name AS paper_printed_by_name, pu.name AS paper_sent_by_name, pr.name AS paper_returned_by_name, cu.name AS created_by_name, vu.name AS verified_by_name, du.name AS decided_by_name, ru.name AS returned_by_name, lu.name AS letter_by_name, au.name AS arrived_by_name
                 FROM enrollment_applications a
                 LEFT JOIN users cu ON cu.id = a.created_by
                 LEFT JOIN users vu ON vu.id = a.verified_by
                 LEFT JOIN users du ON du.id = a.decided_by
                 LEFT JOIN users pp ON pp.id = a.paper_printed_by
+                LEFT JOIN users tu ON tu.id = a.atii_by
                 LEFT JOIN users pu ON pu.id = a.paper_sent_by
                 LEFT JOIN users pr ON pr.id = a.paper_returned_by
                 LEFT JOIN users ru ON ru.id = a.returned_by
@@ -311,6 +314,9 @@ const shape = (a, { full = false } = {}) => ({
       stoppedByApplicant: a.applicant_stopped_at ? { at: a.applicant_stopped_at, reason: a.applicant_stop_reason } : null,
       nextFollowUpAt: a.followups_stopped_at ? null : new Date(Date.parse(a.last_followup_at || a.letter_at) + (Number(getSettings().visaFollowUpDays) || 14) * 864e5).toISOString(),
     } : null,
+    studyYears: a.study_years,
+    atii: a.atii_at ? { by: person(a.atii_by, a.atii_by_name), at: a.atii_at, years: a.atii_years, reference: a.letter_reference, comment: a.atii_comment } : null,
+    // The application pack was sent (by the Application Coordinator)
     letter: a.letter_at ? { by: person(a.letter_by, a.letter_by_name), at: a.letter_at, reference: a.letter_reference } : null,
     emails: db.prepare('SELECT e.id, e.kind, e.to_addr, e.subject, e.body, e.status, e.error, e.attachments, e.created_at, e.sent_by, u.name AS sent_by_name FROM enrollment_emails e LEFT JOIN users u ON u.id = e.sent_by WHERE e.application_id = ? ORDER BY e.id DESC').all(a.id)
       .map((e) => ({ id: e.id, kind: e.kind, to: e.to_addr, subject: e.subject, body: e.body, status: e.status, error: e.error, attachments: e.attachments ? JSON.parse(e.attachments) : [], at: e.created_at, by: person(e.sent_by, e.sent_by_name) })),
@@ -599,7 +605,7 @@ async function emailApplicant(a, kind, { reason = '', failedChecks = [], attachm
   const s = getSettings();
   const tpl = s.emails[kind];
   const vars = {
-    applicantName: a.applicant_name, reference: a.reference, applicationNumber: a.application_number || '', number: a.application_number || a.reference, letterReference: a.letter_reference || '',
+    applicantName: a.applicant_name, reference: a.reference, applicationNumber: a.application_number || '', number: a.application_number || a.reference, letterReference: a.letter_reference || '', studyYears: a.atii_years ? `${a.atii_years} year${a.atii_years === 1 ? '' : 's'}` : '',
     updateLink: a.followup_token ? `${config.appUrl}/p/enrollment/visa/${a.followup_token}` : '',
     correctionLink: a.correction_token ? `${config.appUrl}/p/enrollment/correct/${a.correction_token}` : '',
     correctBy: a.correction_expires_at ? new Date(a.correction_expires_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '',
@@ -1008,7 +1014,7 @@ export default {
     { key: 'enrollment.edit', label: 'Edit application details (before verification)' },
     { key: 'enrollment.validate', label: 'Verify applications (Application Coordinator)' },
     { key: 'enrollment.decide', label: 'Approve or reject applications (Approver)' },
-    { key: 'enrollment.letters', label: 'Send application packs, or decline approved applications (ATII Letter Generator)' },
+    { key: 'enrollment.letters', label: 'Approve or reject approved applications for the ATII Letter (ATII Coordinator)' },
     { key: 'enrollment.visa', label: 'Record visa status, visa document and arrival; stop follow-up emails' },
     { key: 'enrollment.delete', label: 'Delete applications' },
     { key: 'enrollment.settings', label: 'Manage checks, applicant emails and reminders' },
@@ -1030,8 +1036,8 @@ export default {
     },
     {
       key: 'letter_generator',
-      name: 'ATII Letter Generator',
-      description: 'Enters the ATII reference, uploads the ATII letter and sends the application pack; or declines back to the coordinators with a reason.',
+      name: 'ATII Coordinator',
+      description: 'Approves applications after the Approver, with the duration of study and ATII reference, which generates the ATII Letter; or rejects them back to the coordinators with a reason.',
       sections: ['enrollment'],
       permissions: ['enrollment.letters', 'enrollment.visa'],
     },
@@ -1039,7 +1045,8 @@ export default {
   notificationTypes: {
     enrollment_waiting: 'Applications awaiting processing too long',
     enrollment_approval: 'Applications waiting for approval',
-    enrollment_letter: 'Approved applications waiting for their pack',
+    enrollment_letter: 'Approved applications waiting for the ATII Coordinator',
+    enrollment_pack_ready: 'ATII-approved applications ready for their application pack',
     enrollment_returned: 'Applications sent back to coordinators',
     enrollment_optout: 'Applicants who stop the visa reminders',
     enrollment_visa: 'Applicants who update their visa status or arrival date',
@@ -1124,6 +1131,11 @@ export default {
     add('letter_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
     add('letter_at', 'TEXT');
     add('letter_reference', 'TEXT');
+    add('study_years', 'REAL');          // duration of study (years) the Application Coordinator asks for at verification
+    add('atii_years', 'REAL');           // the duration the ATII Coordinator approved (on the ATII Letter)
+    add('atii_by', 'INTEGER REFERENCES users(id) ON DELETE SET NULL');
+    add('atii_at', 'TEXT');
+    add('atii_comment', 'TEXT');
     add('visa_status', 'TEXT');
     add('visa_note', 'TEXT');
     add('visa_updated_at', 'TEXT');
@@ -1201,6 +1213,14 @@ export default {
   },
 
   upgrades: [
+    {
+      // "ATII Letter Generator" is now the "ATII Coordinator" (Imraan, 26 Dec 2026), unless an administrator renamed it
+      id: 'enrollment-atii-coordinator-role',
+      run() {
+        db.prepare("UPDATE roles SET name = 'ATII Coordinator', description = ? WHERE key = 'letter_generator' AND name = 'ATII Letter Generator'")
+          .run('Approves applications after the Approver, with the duration of study and ATII reference, which generates the ATII Letter; or rejects them back to the coordinators with a reason.');
+      },
+    },
     {
       // What these two checks ask now shows under the name and the ID or passport number themselves (Imraan, 25 Dec 2026)
       id: 'enrollment-name-number-checks-on-fields',
@@ -1372,7 +1392,7 @@ export default {
         where.push('(a.applicant_name LIKE ? OR a.email LIKE ? OR a.reference LIKE ? OR a.application_number LIKE ? OR a.phone LIKE ? OR a.letter_reference LIKE ?)');
         args.push(...Array(6).fill(`%${q}%`));
       }
-      const order = ['awaiting_processing', 'awaiting_approval', 'awaiting_letter'].includes(req.query.status) ? 'a.created_at ASC, a.id ASC' : 'a.received_on DESC, a.id DESC';
+      const order = ['awaiting_processing', 'awaiting_approval', 'awaiting_letter', 'awaiting_pack'].includes(req.query.status) ? 'a.created_at ASC, a.id ASC' : 'a.received_on DESC, a.id DESC';
       const rows = db.prepare(`${SELECT} ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY ${order}`).all(...args);
       const s = getSettings();
       res.json({ applications: rows.map((a) => shape(a)), statuses: STATUSES, counts: counts(), reminderAfterHours: s.reminderAfterHours,
@@ -1578,18 +1598,20 @@ export default {
       const reapply = req.body?.outcome === 'reapply';
       const correction = !passed && !reapply && flags.length > 0 && !!a.email;
       const status = passed ? 'awaiting_approval' : correction ? 'awaiting_correction' : 'failed_validation';
+      // The duration of study is asked for when the application goes for approval
+      const studyYears = passed ? yearsOf(req.body?.studyYears) : a.study_years;
       const ts = now();
       tx(() => {
         // The number is given at the coordinator's first decision: verified, or sent back for corrections (not when asked to re-apply)
         const number = passed || correction ? (a.application_number || nextApplicationNumber()) : a.application_number;
-        db.prepare(`UPDATE enrollment_applications SET status = ?, application_number = ?, verified_by = ?, verified_at = ?, verification_checks = ?, verification_note = ?, verification_flags = ?, corrections = NULL, updated_at = ? WHERE id = ?`)
-          .run(status, number, req.user.id, ts, JSON.stringify(results), note, flags.length ? JSON.stringify(flags) : null, ts, a.id);
+        db.prepare(`UPDATE enrollment_applications SET status = ?, application_number = ?, verified_by = ?, verified_at = ?, verification_checks = ?, verification_note = ?, verification_flags = ?, corrections = NULL, study_years = ?, updated_at = ? WHERE id = ?`)
+          .run(status, number, req.user.id, ts, JSON.stringify(results), note, flags.length ? JSON.stringify(flags) : null, studyYears, ts, a.id);
         if (correction) {
           db.prepare('UPDATE enrollment_applications SET correction_token = ?, correction_requested_at = ?, correction_expires_at = ?, correction_reminded_at = NULL WHERE id = ?')
             .run(randomToken(), ts, new Date(Date.parse(ts) + correctionDays() * 864e5).toISOString(), a.id);
         }
         audit(req, passed ? 'enrollment.verified' : correction ? 'enrollment.correction_requested' : 'enrollment.verification_failed', { targetType: TARGET, targetId: a.id, targetLabel: label(get(a.id)),
-          details: { applicationNumber: number, failed: results.filter((x) => !x.ok).map((x) => x.label), ...(flags.length && { notValid: flags.map(flagText) }), note } });
+          details: { applicationNumber: number, ...(passed && { studyYears }), failed: results.filter((x) => !x.ok).map((x) => x.label), ...(flags.length && { notValid: flags.map(flagText) }), note } });
       });
       const after = get(a.id);
       if (passed) {
@@ -1617,47 +1639,85 @@ export default {
       res.json({ application: shape(get(a.id), { full: true }) });
     });
 
-    /** ATII Letter Generator: uploads the ATII letter for an approved application (replaces an earlier upload). */
-    r.post('/:id/letter-file', requirePerm('enrollment.letters'), upload, (req, res) => {
+    /** The ATII Letter for this application, as it would be generated (the ATII Coordinator views it before approving). */
+    const letterData = (a, { years, reference, approvedBy }) => {
+      const f = a.fields ? JSON.parse(a.fields) : {};
+      const find = (re) => { const k = Object.keys(f).find((x) => re.test(x)); return k ? String(f[k]).replace(/\s*\(https?:[^)]*\)/g, '').trim() : ''; };
+      return {
+        institution: getSettings().institutionName || config.appName, date: new Date(), applicantName: a.applicant_name,
+        applicationNumber: a.application_number, reference: a.reference, atiiReference: reference, studyYears: years,
+        course: find(/^course/i), nationality: find(/^nationality/i), passportNumber: find(/passport\s*(number|no)/i), idNumber: find(/^id\s*(number|no)/i), approvedBy,
+      };
+    };
+    const yearsOf = (v, field = 'Duration of study (years)') => {
+      const n = Number(String(v ?? '').trim().replace(',', '.'));
+      if (String(v ?? '').trim() === '' ) throw httpError(400, `${field} is required.`);
+      if (!Number.isFinite(n) || n <= 0 || n > 20) throw httpError(400, `${field} must be a number of years between 0 and 20.`);
+      return Math.round(n * 10) / 10;
+    };
+    r.get('/:id/atii/preview.pdf', requirePerm('enrollment.letters'), async (req, res) => {
       const a = load(req);
-      if (a.status !== 'awaiting_letter') throw httpError(409, 'Letters can only be added to approved applications waiting for their pack.');
-      db.prepare("UPDATE enrollment_files SET active = 0 WHERE kind = 'letter' AND application_id = ?").run(a.id);
-      const f = saveUpload(req, 'letter', a.id);
-      audit(req, 'enrollment.letter_upload', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { file: f.name } });
-      res.status(201).json({ file: fileInfo(f) });
+      const years = req.query.years ? yearsOf(req.query.years) : a.study_years || 0;
+      const pdf = await atiiLetterPdf(letterData(a, { years, reference: String(req.query.reference || '').slice(0, 100), approvedBy: req.user.name }));
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', 'inline; filename="ATII Letter (preview).pdf"');
+      res.send(pdf);
     });
 
     /**
-     * ATII Letter Generator: either sends the application pack (ATII reference number + letter + the standard documents),
-     * or declines with a reason and sends the application back to the coordinators.
+     * ATII Coordinator: approves (duration of study + ATII reference; the ATII Letter is generated and saved, and the
+     * Application Coordinators send the pack), or rejects with a reason (back to the coordinators; nothing is emailed).
      */
-    r.post('/:id/letter', requirePerm('enrollment.letters'), async (req, res) => {
+    r.post('/:id/atii', requirePerm('enrollment.letters'), async (req, res) => {
       const a = load(req);
-      if (a.status !== 'awaiting_letter') throw httpError(409, 'Only approved applications waiting for their pack can be handled here.');
-      const action = oneOf(req.body?.action, ['send_pack', 'decline'], 'Action', null);
-      if (!action) throw httpError(400, 'Choose send pack or decline.');
+      if (a.status !== 'awaiting_letter') throw httpError(409, 'Only applications waiting for the ATII Coordinator can be approved or rejected here.');
+      const action = oneOf(req.body?.action, ['approve', 'reject'], 'Action', null);
+      if (!action) throw httpError(400, 'Choose approve or reject.');
       const ts = now();
-      if (action === 'send_pack') {
+      if (action === 'approve') {
+        const years = yearsOf(req.body?.studyYears);
         const ref = str(req.body?.reference, { field: 'ATII reference number', max: 100, required: true });
-        const letter = db.prepare("SELECT * FROM enrollment_files WHERE kind = 'letter' AND application_id = ? AND active = 1 ORDER BY id DESC LIMIT 1").get(a.id);
-        if (!letter) throw httpError(400, 'Upload the ATII letter first.');
-        if (!a.email) throw httpError(400, 'The application has no email address, so the pack can’t be emailed. Ask a coordinator to add one.');
-        db.prepare("UPDATE enrollment_applications SET status = 'pack_sent', letter_by = ?, letter_at = ?, letter_reference = ?, followup_token = COALESCE(followup_token, ?), followup_token_expires_at = ?, updated_at = ? WHERE id = ?").run(req.user.id, ts, ref, randomToken(), new Date(Date.now() + linkLifetime()).toISOString(), ts, a.id);
-        const docs = [...packDocuments(), letter];
-        audit(req, 'enrollment.pack_sent', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { reference: ref, documents: docs.map((d) => d.name) } });
-        await emailApplicant(get(a.id), 'pack', { attachments: docs.map(attachment) });
+        const comment = str(req.body?.comment, { field: 'Comment', max: 2000 });
+        const pdf = await atiiLetterPdf(letterData(a, { years, reference: ref, approvedBy: req.user.name }));
+        const name = `ATII Letter ${a.application_number || a.reference} ${a.applicant_name}.pdf`.replace(/[\\/:*?"<>|]+/g, ' ');
+        tx(() => {
+          db.prepare("UPDATE enrollment_files SET active = 0 WHERE kind = 'letter' AND application_id = ?").run(a.id);
+          saveBuffer('letter', a.id, name, 'application/pdf', pdf, req.user.id);
+          db.prepare("UPDATE enrollment_applications SET status = 'awaiting_pack', atii_years = ?, atii_by = ?, atii_at = ?, atii_comment = ?, letter_reference = ?, updated_at = ? WHERE id = ?")
+            .run(years, req.user.id, ts, comment, ref, ts, a.id);
+          audit(req, 'enrollment.atii_approved', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { studyYears: years, requested: a.study_years, reference: ref, comment } });
+        });
+        for (const id of usersWithPermission('enrollment.validate')) {
+          notify(id, { type: 'enrollment_pack_ready', title: `Application ${a.application_number} (${a.applicant_name}) was approved by the ATII Coordinator: send the application pack`, link: `#/app/enrollment/${a.id}` });
+        }
       } else {
         const reason = str(req.body?.reason, { field: 'Reason', max: 2000 });
-        if (!reason) throw httpError(400, 'A reason is required when declining an application.');
+        if (!reason) throw httpError(400, 'A reason is required when rejecting an application.');
         db.prepare(`UPDATE enrollment_applications SET status = 'awaiting_processing', returned_by = ?, returned_at = ?, return_reason = ?,
                     verified_by = NULL, verified_at = NULL, verification_checks = NULL, verification_note = NULL, verification_flags = NULL,
                     decided_by = NULL, decided_at = NULL, decision_comment = NULL, decided_on_behalf_of = NULL, paper_printed_by = NULL, paper_printed_at = NULL, paper_approver = NULL, paper_sent_by = NULL, paper_sent_at = NULL,
                     paper_returned_by = NULL, paper_returned_at = NULL, updated_at = ? WHERE id = ?`).run(req.user.id, ts, reason, ts, a.id);
         audit(req, 'enrollment.returned', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { reason, previous: { verifiedAt: a.verified_at, decidedAt: a.decided_at, approvalComment: a.decision_comment } } });
         for (const id of usersWithPermission('enrollment.validate')) {
-          notify(id, { type: 'enrollment_returned', title: `Application ${a.application_number} (${a.applicant_name}) was sent back by the letter generator`, body: `Reason: ${reason}`, link: `#/app/enrollment/${a.id}` });
+          notify(id, { type: 'enrollment_returned', title: `Application ${a.application_number} (${a.applicant_name}) was rejected by the ATII Coordinator`, body: `Reason: ${reason}`, link: `#/app/enrollment/${a.id}` });
         }
       }
+      res.json({ application: shape(get(a.id), { full: true }) });
+    });
+
+    /** Application Coordinator: emails the application pack (standard documents + the ATII Letter) to the applicant. */
+    r.post('/:id/pack', requirePerm('enrollment.validate'), async (req, res) => {
+      const a = load(req);
+      if (a.status !== 'awaiting_pack') throw httpError(409, 'Only applications the ATII Coordinator approved can have their pack sent.');
+      const letter = latestFile('letter', a.id);
+      if (!letter) throw httpError(400, 'The ATII Letter is missing. Ask the ATII Coordinator to approve the application again.');
+      if (!a.email) throw httpError(400, 'The application has no email address, so the pack can’t be emailed. Add one first.');
+      const ts = now();
+      db.prepare("UPDATE enrollment_applications SET status = 'pack_sent', letter_by = ?, letter_at = ?, followup_token = COALESCE(followup_token, ?), followup_token_expires_at = ?, updated_at = ? WHERE id = ?")
+        .run(req.user.id, ts, randomToken(), new Date(Date.now() + linkLifetime()).toISOString(), ts, a.id);
+      const docs = [...packDocuments(), letter];
+      audit(req, 'enrollment.pack_sent', { targetType: TARGET, targetId: a.id, targetLabel: label(a), details: { reference: a.letter_reference, documents: docs.map((d) => d.name) } });
+      await emailApplicant(get(a.id), 'pack', { attachments: docs.map(attachment) });
       res.json({ application: shape(get(a.id), { full: true }) });
     });
 
@@ -1758,7 +1818,7 @@ export default {
       if (decision === 'reject') await emailApplicant(get(a.id), 'rejected', { reason: comment });
       else {
         for (const id of usersWithPermission('enrollment.letters')) {
-          notify(id, { type: 'enrollment_letter', title: `Application ${a.application_number} (${a.applicant_name}) was approved and needs its application pack`, link: `#/app/enrollment/${a.id}` });
+          notify(id, { type: 'enrollment_letter', title: `Application ${a.application_number} (${a.applicant_name}) was approved and is waiting for the ATII Coordinator`, link: `#/app/enrollment/${a.id}` });
         }
       }
       res.json({ application: shape(get(a.id), { full: true }) });

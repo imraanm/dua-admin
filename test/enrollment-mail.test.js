@@ -393,7 +393,7 @@ test('the applicant is reminded to correct after 7 days; after 14 the link expir
 
 test('with nothing marked as not valid, verifying passes without any checks', async () => {
   const { applications: [m] } = await call('GET', '/apps/enrollment?q=Musa');
-  const r = await call('POST', `/apps/enrollment/${m.id}/verify`, { checks: {} });
+  const r = await call('POST', `/apps/enrollment/${m.id}/verify`, { checks: {}, studyYears: 2 });
   assert.equal(r.application.status, 'awaiting_approval');
   assert.match(r.application.applicationNumber, /^\d{4}-\d{4}$/);
 });

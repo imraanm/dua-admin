@@ -383,6 +383,7 @@ function historyHtml(entries) {
     'enrollment.paper_sent_undone': 'unticked “Delivered to the Approver”',
     'enrollment.paper_returned': 'received the printed application back from the Approver',
     'enrollment.paper_returned_undone': 'undid receiving the printed application back',
+    'enrollment.atii_approved': 'approved the application as ATII Coordinator; the ATII Letter was generated',
     'enrollment.message_in': 'replied by email',
     'enrollment.message_out': 'wrote to the applicant',
     'enrollment.message_filed': 'filed a reply under this application',
@@ -457,12 +458,16 @@ async function detailView(el, ctx, id) {
   const canVerify = ctx.can('enrollment.validate') && a.status === 'awaiting_processing';
   const canDecide = ctx.can('enrollment.decide') && a.status === 'awaiting_approval';
   const canLetter = ctx.can('enrollment.letters') && a.status === 'awaiting_letter';
+  const canPack = ctx.can('enrollment.validate') && a.status === 'awaiting_pack';
+  const yrs = (n) => `${n} year${Number(n) === 1 ? '' : 's'}`;
 
   const v = a.verification;
   // Verification: each check is answered in the card it is about (above); this is where it is submitted
   const verificationFooter = () => (canVerify ? html`
     <form id="verify-form" class="space-y-4" novalidate>
       ${checksBlock(a._otherChecks, true)}
+      <label class="block" data-study-years><span class="label">Duration of study (years) <span class="req">*</span> <span class="opt">(needed to submit for approval)</span></span>
+        <input name="studyYears" type="number" inputmode="decimal" min="0.5" max="20" step="0.5" class="input w-40" value="${a.studyYears ?? ''}"></label>
       <label class="block"><span class="label">Note <span class="opt">(optional; included in the email to the applicant)</span></span><textarea name="note" class="input" rows="3" maxlength="2000"></textarea></label>
       <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
       <div class="flex flex-wrap justify-end gap-2">
@@ -538,30 +543,51 @@ async function detailView(el, ctx, id) {
     : a.status === 'awaiting_approval' ? html`<p class="text-sm text-slate-500">Waiting for the Approver.</p>`
     : html`<p class="text-sm text-slate-500">${a.status === 'failed_validation' ? 'Not sent for approval: it failed verification.' : 'Waiting for verification first.'}</p>`;
 
+  // 3. The ATII Coordinator approves (generating the ATII Letter) or rejects back to the coordinators
+  const t = a.atii;
   const letterBody = canLetter ? html`
-    <form id="letter-form" class="space-y-4" novalidate>
-      <p class="text-sm text-slate-600">Enter the ATII reference number and upload the ATII letter, then send the application pack. It is emailed to ${a.email || html`<span class="text-rose-700">(no email address)</span>`} with these attachments:</p>
-      <ul class="space-y-1 text-sm">
-        ${packDocuments.map((f) => html`<li class="flex items-center gap-2">${icon('paperclip', 'size-4 text-slate-400')}${fileLink(f)}</li>`)}
-        <li class="flex items-center gap-2">${icon('paperclip', 'size-4 text-slate-400')}${a.letterFile ? html`${fileLink(a.letterFile)} <span class="text-xs text-slate-500">(ATII letter)</span>` : html`<span class="text-slate-500">The ATII letter (not uploaded yet)</span>`}</li>
-      </ul>
-      ${!packDocuments.length ? html`<p class="text-xs text-amber-700">No standard pack documents are set up yet (Enrollment → Settings).</p>` : ''}
+    <form id="atii-form" class="space-y-4" novalidate>
+      <p class="text-sm text-slate-600">Approve the application with the duration of study you think appropriate and the ATII reference number. The ATII Letter is generated from these; preview it before approving. Once approved, the Application Coordinator sends the application pack with the letter.</p>
       <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <label class="block"><span class="label">Duration of study (years) <span class="req">*</span></span>
+          <input name="studyYears" type="number" inputmode="decimal" min="0.5" max="20" step="0.5" class="input" value="${a.studyYears ?? ''}">
+          ${a.studyYears ? html`<span class="mt-1 block text-xs text-slate-500">The Application Coordinator asked for ${yrs(a.studyYears)}.</span>` : ''}</label>
         <label class="block"><span class="label">ATII reference number <span class="req">*</span></span><input name="reference" class="input" maxlength="100"></label>
-        <div><span class="label">ATII letter <span class="req">*</span></span>
-          <label class="btn btn-secondary cursor-pointer">${icon('upload', 'size-4')} ${a.letterFile ? 'Replace letter' : 'Upload letter'}<input type="file" id="letter-file" class="sr-only"></label></div>
       </div>
-      <div class="flex justify-end"><button type="button" data-letter="send_pack" class="btn btn-primary">${icon('mail', 'size-4')} Send application pack</button></div>
+      <label class="block"><span class="label">Comment <span class="opt">(optional)</span></span><textarea name="comment" class="input" rows="2" maxlength="2000"></textarea></label>
+      <div class="flex flex-wrap justify-end gap-2">
+        <button type="button" data-atii-preview class="btn btn-secondary">${icon('external', 'size-4')} Preview the ATII Letter</button>
+        <button type="button" data-atii="approve" class="btn btn-primary">${icon('check', 'size-4')} Approve</button>
+      </div>
       <div class="border-t border-slate-200 pt-4">
-        <label class="block"><span class="label">Or decline: reason <span class="opt">(required; the application goes back to the Application Coordinators)</span></span><textarea name="reason" class="input" rows="3" maxlength="2000"></textarea></label>
-        <div class="mt-3 flex justify-end"><button type="button" data-letter="decline" class="btn btn-secondary text-rose-700">${icon('x', 'size-4')} Decline and send back</button></div>
+        <label class="block"><span class="label">Or reject: reason <span class="opt">(required; the application goes back to the Application Coordinators; nothing is emailed to the applicant)</span></span><textarea name="reason" class="input" rows="3" maxlength="2000"></textarea></label>
+        <div class="mt-3 flex justify-end"><button type="button" data-atii="reject" class="btn btn-secondary text-rose-700">${icon('x', 'size-4')} Reject and send back</button></div>
       </div>
       <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
+    </form>` : t ? html`
+      <p class="text-sm text-slate-600">${statusBadge('Approved', 'green')} <span class="ml-2">${by(t)}</span></p>
+      <dl class="mt-3 grid grid-cols-1 gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_1fr]">
+        <dt class="text-slate-500">Duration of study</dt><dd class="font-medium">${yrs(t.years)}${a.studyYears && a.studyYears !== t.years ? html` <span class="font-normal text-slate-500">(${yrs(a.studyYears)} requested)</span>` : ''}</dd>
+        <dt class="text-slate-500">ATII reference number</dt><dd class="font-mono font-medium">${t.reference}</dd>
+        ${a.letterFile ? html`<dt class="text-slate-500">ATII Letter</dt><dd>${fileLink(a.letterFile)}</dd>` : ''}
+      </dl>
+      ${t.comment ? html`<blockquote class="mt-3 border-l-2 border-slate-200 pl-3 text-sm whitespace-pre-line text-slate-600">${t.comment}</blockquote>` : ''}`
+    : html`<p class="text-sm text-slate-500">${a.status === 'awaiting_letter' ? 'Waiting for the ATII Coordinator.' : 'After the Approver, the ATII Coordinator approves the application and the ATII Letter is generated.'}</p>`;
+
+  // 4. The Application Coordinator sends the application pack
+  const packBody = canPack ? html`
+    <form id="pack-form" class="space-y-4" novalidate>
+      <p class="text-sm text-slate-600">The application pack is emailed to ${a.email || html`<span class="text-rose-700">(no email address)</span>`} with these attachments:</p>
+      <ul class="space-y-1 text-sm">
+        ${packDocuments.map((f) => html`<li class="flex items-center gap-2">${icon('paperclip', 'size-4 text-slate-400')}${fileLink(f)}</li>`)}
+        <li class="flex items-center gap-2">${icon('paperclip', 'size-4 text-slate-400')}${a.letterFile ? html`${fileLink(a.letterFile)} <span class="text-xs text-slate-500">(ATII Letter)</span>` : html`<span class="text-rose-700">The ATII Letter is missing</span>`}</li>
+      </ul>
+      ${!packDocuments.length ? html`<p class="text-xs text-amber-700">No standard pack documents are set up yet (Enrollment → Settings).</p>` : ''}
+      <div data-error class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"></div>
+      <div class="flex justify-end"><button type="button" data-send-pack class="btn btn-primary">${icon('mail', 'size-4')} Send application pack</button></div>
     </form>` : a.letter ? html`
-      <p class="text-sm text-slate-600">${statusBadge('Application pack sent', 'green')} <span class="ml-2">${by(a.letter)}</span></p>
-      <p class="mt-2 text-sm"><span class="text-slate-500">ATII reference number:</span> <span class="font-mono font-medium">${a.letter.reference}</span></p>
-      ${a.letterFile ? html`<p class="mt-1 text-sm"><span class="text-slate-500">ATII letter:</span> ${fileLink(a.letterFile)}</p>` : ''}`
-    : html`<p class="text-sm text-slate-500">Approved applications go to the ATII Letter Generator, who sends the application pack.</p>`;
+      <p class="text-sm text-slate-600">${statusBadge('Application pack sent', 'green')} <span class="ml-2">${by(a.letter)}</span></p>`
+    : html`<p class="text-sm text-slate-500">${a.status === 'awaiting_pack' ? 'Waiting for an Application Coordinator to send it.' : 'Once the ATII Coordinator approves, the Application Coordinator sends the application pack with the ATII Letter.'}</p>`;
 
   const vi = a.visa;
   const canVisa = ctx.can('enrollment.visa');
@@ -618,7 +644,7 @@ async function detailView(el, ctx, id) {
     </div>
     ${a.returned && a.status === 'awaiting_processing' ? html`
       <div class="mb-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-        ${icon('alert', 'size-4 inline -mt-0.5')} Sent back by the letter generator (${a.returned.by?.name || 'someone'}, ${fmtDateTime(a.returned.at)}). Please verify it again.
+        ${icon('alert', 'size-4 inline -mt-0.5')} Sent back by the ATII Coordinator (${a.returned.by?.name || 'someone'}, ${fmtDateTime(a.returned.at)}). Please verify it again.
         <blockquote class="mt-1 border-l-2 border-rose-200 pl-3 whitespace-pre-line">${a.returned.reason}</blockquote>
       </div>` : ''}
     <div class="grid grid-cols-1 gap-4 lg:grid-cols-3">
@@ -641,9 +667,10 @@ async function detailView(el, ctx, id) {
             <h3 class="mb-3 text-sm font-semibold text-slate-900">${canVerify ? 'Submit verification' : '1. Verification (Application Coordinator)'}</h3>
             ${verificationFooter()}
           </div>`)}
-        ${section('2. Approval (Approver)', html`${decisionBody}${paperBody}`, canDecide || paperBody ? 'ring-2 ring-brand-200' : '')}
-        ${a.status !== 'rejected' && a.status !== 'failed_validation' ? section('3. ATII letter and application pack (ATII Letter Generator)', letterBody, canLetter ? 'ring-2 ring-brand-200' : '') : ''}
-        ${vi ? section('4. Visa, arrival date and arrival', visaBody) : ''}
+        ${section('2. Approval (Approver)', html`${a.studyYears ? html`<p class="mb-3 text-sm"><span class="text-slate-500">Duration of study requested by the Application Coordinator:</span> <span class="font-medium">${yrs(a.studyYears)}</span></p>` : ''}${decisionBody}${paperBody}`, canDecide || paperBody ? 'ring-2 ring-brand-200' : '')}
+        ${a.status !== 'rejected' && a.status !== 'failed_validation' ? section('3. ATII approval and ATII Letter (ATII Coordinator)', letterBody, canLetter ? 'ring-2 ring-brand-200' : '') : ''}
+        ${a.status !== 'rejected' && a.status !== 'failed_validation' ? section('4. Application pack (Application Coordinator)', packBody, canPack ? 'ring-2 ring-brand-200' : '') : ''}
+        ${vi ? section('5. Visa, arrival date and arrival', visaBody) : ''}
       </div>
       <div class="space-y-4">
         ${section('Messages', html`
@@ -734,7 +761,10 @@ async function detailView(el, ctx, id) {
     if (failing && !(await confirmDialog(correcting
       ? { title: 'Ask the applicant to correct?', message: `The applicant will be emailed a private link to correct the ${flags.length === 1 ? 'answer' : `${flags.length} answers`} marked invalid. They have ${correctionDays} days.`, confirmLabel: 'Send the correction link' }
       : { title: 'Fail verification?', message: 'The application will fail verification, and the applicant will be emailed and asked to re-apply.', confirmLabel: 'Fail verification' }))) return;
-    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/verify`, { checks: answers, flags, note: f.note.value }))) {
+    if (!flags.length && !(Number(f.studyYears.value) > 0)) {
+      const err = $('[data-error]', f); err.textContent = 'Enter the duration of study in years (a number).'; err.classList.remove('hidden'); f.studyYears.focus(); return;
+    }
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/verify`, { checks: answers, flags, note: f.note.value, studyYears: f.studyYears.value }))) {
       toast(correcting ? 'The applicant has been emailed a link to correct their answers.' : failing ? 'Verification failed; the applicant has been emailed.' : 'Verified and sent for approval.'); reload();
     }
   });
@@ -762,7 +792,7 @@ async function detailView(el, ctx, id) {
     if (reject && !f.comment.value.trim()) { const err = $('[data-error]', f); err.textContent = 'A reason is required when rejecting an application.'; err.classList.remove('hidden'); f.comment.focus(); return; }
     if (reject && !(await confirmDialog({ title: 'Reject application?', message: 'The applicant will be emailed that the application has been declined.', confirmLabel: 'Reject' }))) return;
     if (await submitting(f, () => api.post(`/apps/enrollment/${id}/decision`, { decision: b.dataset.decide, comment: f.comment.value }))) {
-      toast(reject ? 'Rejected; the applicant has been emailed.' : 'Approved and sent to the letter generator.'); reload();
+      toast(reject ? 'Rejected; the applicant has been emailed.' : 'Approved and sent to the ATII Coordinator.'); reload();
     }
   });
 
@@ -785,9 +815,9 @@ async function detailView(el, ctx, id) {
     const reject = b.dataset.behalf === 'reject';
     if (reject && !f.comment.value.trim()) { const err = $('[data-error]', f); err.textContent = 'A reason is required when the application is rejected.'; err.classList.remove('hidden'); f.comment.focus(); return; }
     if (!(await confirmDialog({ title: reject ? `Record that ${a.paper.approver} rejected it?` : `Record that ${a.paper.approver} approved it?`,
-      message: reject ? 'The applicant will be emailed that the application has been declined.' : 'It goes to the ATII Letter Generator next.', confirmLabel: reject ? 'Reject' : 'Approve' }))) return;
+      message: reject ? 'The applicant will be emailed that the application has been declined.' : 'It goes to the ATII Coordinator next.', confirmLabel: reject ? 'Reject' : 'Approve' }))) return;
     if (await submitting(f, () => api.post(`/apps/enrollment/${id}/decision`, { decision: b.dataset.behalf, comment: f.comment.value, onBehalf: true }))) {
-      toast(reject ? 'Rejected; the applicant has been emailed.' : 'Approved and sent to the letter generator.'); reload();
+      toast(reject ? 'Rejected; the applicant has been emailed.' : 'Approved and sent to the ATII Coordinator.'); reload();
     }
   });
 
@@ -821,25 +851,29 @@ async function detailView(el, ctx, id) {
     if (await submitting(f, () => api.post(`/apps/enrollment/${id}/arrived`, { date: f.date.value || null }))) { toast('Marked as arrived.'); reload(); }
   });
 
-  $('#letter-file', el)?.addEventListener('change', async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    try { await api.upload(`/apps/enrollment/${id}/letter-file?name=${encodeURIComponent(file.name)}`, file); toast('ATII letter uploaded.'); reload(); }
-    catch (err) { toast(err.message, 'error'); }
+  on(el, 'click', '[data-atii-preview]', () => {
+    const f = $('#atii-form', el);
+    window.open(`/api/apps/enrollment/${id}/atii/preview.pdf?${new URLSearchParams({ years: f.studyYears.value, reference: f.reference.value })}`, '_blank', 'noopener');
   });
-
-  on(el, 'click', '[data-letter]', async (_e, b) => {
-    const f = $('#letter-form', el);
-    const decline = b.dataset.letter === 'decline';
+  on(el, 'click', '[data-atii]', async (_e, b) => {
+    const f = $('#atii-form', el);
+    const reject = b.dataset.atii === 'reject';
     const err = $('[data-error]', f);
     const fail = (msg, field) => { err.textContent = msg; err.classList.remove('hidden'); field?.focus(); };
-    if (decline && !f.reason.value.trim()) return fail('A reason is required when declining.', f.reason);
-    if (!decline && !f.reference.value.trim()) return fail('Enter the ATII reference number.', f.reference);
-    if (!decline && !a.letterFile) return fail('Upload the ATII letter first.');
-    if (!decline && !(await confirmDialog({ title: 'Send the application pack?', message: `The pack is emailed to ${a.email || 'the applicant'} now.`, confirmLabel: 'Send pack', danger: false }))) return;
-    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/letter`, decline ? { action: 'decline', reason: f.reason.value } : { action: 'send_pack', reference: f.reference.value }))) {
-      toast(decline ? 'Sent back to the Application Coordinators.' : 'Application pack sent.'); reload();
+    if (reject && !f.reason.value.trim()) return fail('A reason is required when rejecting.', f.reason);
+    if (!reject && !(Number(f.studyYears.value) > 0)) return fail('Enter the duration of study in years (a number).', f.studyYears);
+    if (!reject && !f.reference.value.trim()) return fail('Enter the ATII reference number.', f.reference);
+    if (!(await confirmDialog(reject ? { title: 'Reject and send back?', message: 'The application goes back to the Application Coordinators. Nothing is emailed to the applicant.', confirmLabel: 'Reject' }
+      : { title: 'Approve and generate the ATII Letter?', message: `The letter states ${yrs(f.studyYears.value)}. The Application Coordinator then sends the application pack.`, confirmLabel: 'Approve', danger: false }))) return;
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/atii`, reject ? { action: 'reject', reason: f.reason.value }
+      : { action: 'approve', studyYears: f.studyYears.value, reference: f.reference.value, comment: f.comment.value }))) {
+      toast(reject ? 'Sent back to the Application Coordinators.' : 'Approved; the ATII Letter is ready for the Application Coordinator.'); reload();
     }
+  });
+  on(el, 'click', '[data-send-pack]', async () => {
+    const f = $('#pack-form', el);
+    if (!(await confirmDialog({ title: 'Send the application pack?', message: `The pack is emailed to ${a.email || 'the applicant'} now.`, confirmLabel: 'Send pack', danger: false }))) return;
+    if (await submitting(f, () => api.post(`/apps/enrollment/${id}/pack`, {}))) { toast('Application pack sent.'); reload(); }
   });
 
   on(el, 'click', '[data-action=delete]', async () => {

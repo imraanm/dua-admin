@@ -229,7 +229,7 @@ test('demo workflow users are seeded and see their own work first', async () => 
   assert.equal((await lettersUser.login('letters@institution.local', 'Password123')).status, 200);
   const r = await coord.get('/apps/enrollment');
   assert.ok(r.applications.length >= 4);
-  assert.deepEqual(r.statuses.map((s) => s.key), ['awaiting_processing', 'awaiting_correction', 'awaiting_approval', 'awaiting_letter', 'pack_sent', 'arrived', 'rejected', 'failed_validation']);
+  assert.deepEqual(r.statuses.map((s) => s.key), ['awaiting_processing', 'awaiting_correction', 'awaiting_approval', 'awaiting_letter', 'awaiting_pack', 'pack_sent', 'arrived', 'rejected', 'failed_validation']);
   assert.equal(r.counts.awaiting_approval, 1);
   assert.equal((await coord.get('/apps/notices')).status, 200); // individual grant
   assert.equal((await coord.get('/apps/enrollment/settings')).status, 403); // settings are for administrators
@@ -260,7 +260,10 @@ test('verification: every check must be answered; all fine → numbered and awai
   assert.equal((await appr.post(`/apps/enrollment/${appId}/verify`, { checks: {} })).status, 403);
   assert.equal((await coord.post(`/apps/enrollment/${appId}/verify`, { checks: { [checks[0].id]: true } })).status, 400);
   const all = Object.fromEntries(checks.map((c) => [c.id, true]));
-  const a = (await coord.post(`/apps/enrollment/${appId}/verify`, { checks: all })).application;
+  assert.equal((await coord.post(`/apps/enrollment/${appId}/verify`, { checks: all })).status, 400); // duration of study needed
+  assert.equal((await coord.post(`/apps/enrollment/${appId}/verify`, { checks: all, studyYears: 'three' })).status, 400); // a number
+  const a = (await coord.post(`/apps/enrollment/${appId}/verify`, { checks: all, studyYears: '3' })).application;
+  assert.equal(a.studyYears, 3);
   assert.equal(a.status, 'awaiting_approval');
   assert.match(a.applicationNumber, new RegExp(`^${new Date().getFullYear()}-\\d{4}$`));
   assert.equal(a.verification.passed, true);
@@ -288,7 +291,7 @@ test('verification failure needs a note and emails the applicant to re-apply', a
 test('the approver must give a reason to reject; the applicant is emailed with it', async () => {
   const c = (await coord.post('/apps/enrollment', { applicantName: 'Rashid Reject', email: 'rashid@example.com' })).application;
   const { checks } = await coord.get(`/apps/enrollment/${c.id}`);
-  await coord.post(`/apps/enrollment/${c.id}/verify`, { checks: Object.fromEntries(checks.map((x) => [x.id, true])) });
+  await coord.post(`/apps/enrollment/${c.id}/verify`, { checks: Object.fromEntries(checks.map((x) => [x.id, true])), studyYears: 2 });
   assert.equal((await coord.post(`/apps/enrollment/${c.id}/decision`, { decision: 'reject', comment: 'x' })).status, 409); // a coordinator only records a paper decision, once it is back
   assert.equal((await appr.post(`/apps/enrollment/${c.id}/decision`, { decision: 'reject' })).status, 400);
   const r = (await appr.post(`/apps/enrollment/${c.id}/decision`, { decision: 'reject', comment: 'Places are full for this intake.' })).application;
@@ -299,7 +302,7 @@ test('the approver must give a reason to reject; the applicant is emailed with i
   assert.match(mail, /Places are full for this intake\./);
 });
 
-test('approval sends the application to the ATII Letter Generator', async () => {
+test('approval sends the application to the ATII Coordinator', async () => {
   const a = (await appr.post(`/apps/enrollment/${appId}/decision`, { decision: 'approve' })).application;
   assert.equal(a.status, 'awaiting_letter');
   const n = await lettersUser.get('/notifications');
@@ -307,9 +310,11 @@ test('approval sends the application to the ATII Letter Generator', async () => 
   assert.equal((await appr.post(`/apps/enrollment/${appId}/decision`, { decision: 'approve' })).status, 409);
 });
 
-test('the letter generator can decline with a reason; it goes back to the coordinators to verify again', async () => {
-  assert.equal((await lettersUser.post(`/apps/enrollment/${appId}/letter`, { action: 'decline' })).status, 400);
-  const a = (await lettersUser.post(`/apps/enrollment/${appId}/letter`, { action: 'decline', reason: 'Passport number does not match.' })).application;
+test('the ATII Coordinator can reject with a reason; it goes back to the coordinators to verify again', async () => {
+  const sentBefore = outboxFor('zainab@example.com').length;
+  assert.equal((await lettersUser.post(`/apps/enrollment/${appId}/atii`, { action: 'reject' })).status, 400);
+  const a = (await lettersUser.post(`/apps/enrollment/${appId}/atii`, { action: 'reject', reason: 'Passport number does not match.' })).application;
+  assert.equal(outboxFor('zainab@example.com').length, sentBefore); // nothing emailed to the applicant
   assert.equal(a.status, 'awaiting_processing');
   assert.equal(a.returned.reason, 'Passport number does not match.');
   assert.equal(a.verification, null);
@@ -318,27 +323,39 @@ test('the letter generator can decline with a reason; it goes back to the coordi
   assert.ok((await coord.get('/notifications')).notifications.some((x) => x.type === 'enrollment_returned'));
   // Verified and approved again: same number
   const { checks } = await coord.get(`/apps/enrollment/${appId}`);
-  const again = (await coord.post(`/apps/enrollment/${appId}/verify`, { checks: Object.fromEntries(checks.map((x) => [x.id, true])) })).application;
+  const again = (await coord.post(`/apps/enrollment/${appId}/verify`, { checks: Object.fromEntries(checks.map((x) => [x.id, true])), studyYears: 3 })).application;
   assert.equal(again.applicationNumber, number);
   assert.equal((await appr.post(`/apps/enrollment/${appId}/decision`, { decision: 'approve', comment: 'Fine now.' })).application.status, 'awaiting_letter');
 });
 
-test('sending the application pack needs the ATII reference and letter; pack documents are attached', async () => {
+test('the ATII Coordinator approves with a duration and reference, which generates the ATII Letter; the coordinator sends the pack', async () => {
   assert.equal((await upload(admin, '/apps/enrollment/settings/pack-documents', 'Welcome guide.pdf', '%PDF guide')).status, 201);
-  assert.equal((await lettersUser.post(`/apps/enrollment/${appId}/letter`, { action: 'send_pack', reference: 'ATII-77' })).status, 400); // no letter yet
-  assert.equal((await upload(lettersUser, `/apps/enrollment/${appId}/letter-file`, 'ATII letter.pdf', '%PDF letter')).status, 201);
-  assert.equal((await lettersUser.post(`/apps/enrollment/${appId}/letter`, { action: 'send_pack' })).status, 400); // no reference
-  const a = (await lettersUser.post(`/apps/enrollment/${appId}/letter`, { action: 'send_pack', reference: 'ATII-77' })).application;
+  assert.equal((await coord.post(`/apps/enrollment/${appId}/atii`, { action: 'approve', studyYears: 4, reference: 'ATII-77' })).status, 403); // the ATII Coordinator's step
+  assert.equal((await lettersUser.post(`/apps/enrollment/${appId}/atii`, { action: 'approve', reference: 'ATII-77' })).status, 400); // no duration
+  assert.equal((await lettersUser.post(`/apps/enrollment/${appId}/atii`, { action: 'approve', studyYears: 4 })).status, 400); // no reference
+  const preview = await fetch(`${BASE}/api/apps/enrollment/${appId}/atii/preview.pdf?years=4&reference=ATII-77`, { headers: { Cookie: lettersUser.cookie() } });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.headers.get('content-type'), 'application/pdf');
+  assert.equal((await coord.post(`/apps/enrollment/${appId}/pack`, {})).status, 409); // not approved by the ATII Coordinator yet
+  const t = (await lettersUser.post(`/apps/enrollment/${appId}/atii`, { action: 'approve', studyYears: '4', reference: 'ATII-77' })).application;
+  assert.equal(t.status, 'awaiting_pack');
+  assert.deepEqual([t.atii.years, t.atii.reference, t.studyYears], [4, 'ATII-77', 3]); // the ATII Coordinator's duration can differ
+  assert.match(t.letterFile.name, /^ATII Letter .+\.pdf$/);
+  assert.ok((await coord.get('/notifications')).notifications.some((x) => x.type === 'enrollment_pack_ready'));
+  // The Application Coordinator sees the letter and sends the pack
+  assert.equal((await lettersUser.post(`/apps/enrollment/${appId}/pack`, {})).status, 403);
+  const a = (await coord.post(`/apps/enrollment/${appId}/pack`, {})).application;
   assert.equal(a.status, 'pack_sent');
   assert.equal(a.letter.reference, 'ATII-77');
-  assert.deepEqual(a.emails[0].attachments, ['Welcome guide.pdf', 'ATII letter.pdf']);
+  assert.equal(a.letter.by.name, 'Fatima Hendricks');
+  assert.deepEqual(a.emails[0].attachments, ['Welcome guide.pdf', t.letterFile.name]);
   const mail = outboxFor('zainab@example.com').pop();
   assert.match(mail, /ATII-77/);
+  assert.match(mail, /4 years/);
   assert.match(mail, /^Reply-To: feedback@institution\.example$/m); // applicants reply to the feedback address
   assert.match(mail, /reply to this email or write to feedback@institution\.example/);
-  assert.match(mail, /- ATII letter\.pdf/);
   const file = await fetch(`${BASE}/api/apps/enrollment/files/${a.letterFile.id}`, { headers: { Cookie: coord.cookie() } });
-  assert.equal(await file.text(), '%PDF letter');
+  assert.match(await file.text(), /^%PDF/);
 });
 
 const day = 864e5;
@@ -455,10 +472,10 @@ test('staff mark the student as arrived, which closes the private link', async (
 async function packSent(name, email) {
   const x = (await coord.post('/apps/enrollment', { applicantName: name, email })).application;
   const { checks } = await coord.get(`/apps/enrollment/${x.id}`);
-  await coord.post(`/apps/enrollment/${x.id}/verify`, { checks: Object.fromEntries(checks.map((c) => [c.id, true])) });
+  await coord.post(`/apps/enrollment/${x.id}/verify`, { checks: Object.fromEntries(checks.map((c) => [c.id, true])), studyYears: 3 });
   await appr.post(`/apps/enrollment/${x.id}/decision`, { decision: 'approve' });
-  await upload(lettersUser, `/apps/enrollment/${x.id}/letter-file`, 'letter.pdf', '%PDF');
-  await lettersUser.post(`/apps/enrollment/${x.id}/letter`, { action: 'send_pack', reference: `ATII-${x.id}` });
+  await lettersUser.post(`/apps/enrollment/${x.id}/atii`, { action: 'approve', studyYears: 3, reference: `ATII-${x.id}` });
+  await coord.post(`/apps/enrollment/${x.id}/pack`, {});
   await admin.post('/apps/enrollment/settings/run-reminders', { at: new Date(Date.now() + 15 * day).toISOString() });
   return { id: x.id, link: linkIn(outboxFor(email).pop()) };
 }
@@ -523,7 +540,7 @@ test('only administrators delete applications; deletion is audited', async () =>
 
 test('history shows every step of an application', async () => {
   const h = (await coord.get(`/apps/enrollment/${appId}/history`)).entries.map((e) => e.action).reverse();
-  for (const a of ['enrollment.create', 'enrollment.verified', 'enrollment.approved', 'enrollment.returned', 'enrollment.letter_upload', 'enrollment.pack_sent', 'enrollment.visa', 'enrollment.visa_document', 'enrollment.arrived']) assert.ok(h.includes(a), a);
+  for (const a of ['enrollment.create', 'enrollment.verified', 'enrollment.approved', 'enrollment.returned', 'enrollment.atii_approved', 'enrollment.pack_sent', 'enrollment.visa', 'enrollment.visa_document', 'enrollment.arrived']) assert.ok(h.includes(a), a);
 });
 
 test('the dashboard shows each person their own enrollment queue', async () => {
